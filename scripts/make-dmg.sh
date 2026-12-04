@@ -19,19 +19,32 @@ if [[ "${CODESIGN_IDENTITY:-}" == "Developer ID"* ]]; then
   export CODESIGN_FLAGS="--options runtime --timestamp"
 fi
 OUTPUT="$STAGING/Hoardscope.app" scripts/bundle.sh
-ln -s /Applications "$STAGING/Applications"
 
 mkdir -p dist
 DMG="dist/Hoardscope-$VERSION.dmg"
 rm -f "$DMG"
-# Newer macOS replaces `hdiutil create` with `diskutil image`; older ones only have hdiutil.
-# ULFO (LZFSE) opens on every macOS the app runs on.
-if diskutil image create from --help >/dev/null 2>&1; then
-  create=(diskutil image create from --format ULFO --volumeName "Hoardscope $VERSION" "$STAGING" "$DMG")
-else
-  create=(hdiutil create -volname "Hoardscope $VERSION" -srcfolder "$STAGING" -format ULFO -ov "$DMG")
+
+# The drag-to-install window (big icons, Applications next to the app) is laid out by dmgbuild,
+# which writes Finder's layout file directly, without scripting Finder. It's installed once into
+# .build/dmgbuild; offline, or if that fails, the DMG gets the same contents in Finder's default view.
+DMGBUILD=".build/dmgbuild/bin/dmgbuild"
+if [ ! -x "$DMGBUILD" ]; then
+  (python3 -m venv .build/dmgbuild && .build/dmgbuild/bin/pip install --quiet "dmgbuild==1.6.7") >/dev/null 2>&1 \
+    || echo "dmgbuild unavailable: plain DMG layout" >&2
 fi
-if ! output="$("${create[@]}" 2>&1)"; then  # quiet unless it fails (diskutil prints progress)
+if [ -x "$DMGBUILD" ]; then
+  create=("$DMGBUILD" -s packaging/dmg-settings.py -D app="$STAGING/Hoardscope.app" -D icon=Support/AppIcon.icns
+          "Hoardscope $VERSION" "$DMG")
+else
+  ln -s /Applications "$STAGING/Applications"
+  # Newer macOS replaces `hdiutil create` with `diskutil image`; older ones only have hdiutil.
+  if diskutil image create from --help >/dev/null 2>&1; then
+    create=(diskutil image create from --format ULFO --volumeName "Hoardscope $VERSION" "$STAGING" "$DMG")
+  else
+    create=(hdiutil create -volname "Hoardscope $VERSION" -srcfolder "$STAGING" -format ULFO -ov "$DMG")
+  fi
+fi
+if ! output="$("${create[@]}" 2>&1)"; then  # quiet unless it fails
   echo "$output" >&2
   exit 1
 fi

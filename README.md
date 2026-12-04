@@ -98,7 +98,7 @@ Other scripts:
 
 | Script | What it does |
 | --- | --- |
-| `scripts/make-dmg.sh` | Builds `dist/Hoardscope-<version>.dmg` and prints its SHA-256. With `CODESIGN_IDENTITY="Developer ID Application: …"` and `NOTARY_PROFILE=…` it also signs with the hardened runtime, notarizes and staples. |
+| `scripts/make-dmg.sh` | Builds `dist/Hoardscope-<version>.dmg` and prints its SHA-256. The drag-to-install layout comes from [dmgbuild](https://pypi.org/project/dmgbuild/), installed into `.build/dmgbuild` on first use (`packaging/dmg-settings.py`). With `CODESIGN_IDENTITY="Developer ID Application: …"` and `NOTARY_PROFILE=…` it also signs with the hardened runtime, notarizes and staples. |
 | `scripts/make-appcast.sh` | Writes `appcast.xml`, the update feed, for a release DMG (signed with the Sparkle key). |
 | `scripts/make-icon.swift` | Redraws `Support/AppIcon.icns` (and a PNG preview) from vector code. |
 

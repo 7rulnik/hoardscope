@@ -15,6 +15,11 @@ struct HoardscopeApp: App {
         }
         .defaultSize(width: 1180, height: 720)
         .commands {
+            CommandGroup(replacing: .appInfo) {
+                Button("About Hoardscope") {
+                    NSApp.orderFrontStandardAboutPanel(options: [.credits: AboutPanel.credits])
+                }
+            }
             CommandGroup(after: .appInfo) {
                 Button("Check for Updates…") { appDelegate.updates.checkForUpdates() }
                     .disabled(!appDelegate.updates.canCheck)
@@ -216,5 +221,24 @@ enum LaunchOptions {
         try? await Task.sleep(for: .seconds(1))
         if !snapshotMainWindow(to: snapshot) { FileHandle.standardError.write(Data("snapshot failed\n".utf8)) }
         NSApp.terminate(nil)
+    }
+}
+
+/// Credits for the standard About panel: what the app is, and where it lives. Built in code with
+/// system colors, so it reads in dark mode too (credits from an HTML file come out black).
+@MainActor enum AboutPanel {
+    static var credits: NSAttributedString {
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.alignment = .center
+        let base: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: NSFont.smallSystemFontSize),
+            .foregroundColor: NSColor.secondaryLabelColor,
+            .paragraphStyle: paragraph,
+        ]
+        let text = NSMutableAttributedString(string: "Scan once, then browse instantly.\n", attributes: base)
+        var link = base
+        link[.link] = URL(string: "https://github.com/7rulnik/hoardscope")!
+        text.append(NSAttributedString(string: "github.com/7rulnik/hoardscope", attributes: link))
+        return text
     }
 }

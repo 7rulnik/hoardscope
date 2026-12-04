@@ -6,13 +6,13 @@
     <description>Hoardscope updates</description>
     <item>
       <title>Hoardscope 1.0.0</title>
-      <pubDate>Fri, 04 Dec 2026 22:00:24 GMT</pubDate>
-      <sparkle:version>20261205.020016</sparkle:version>
+      <pubDate>Fri, 04 Dec 2026 22:16:46 GMT</pubDate>
+      <sparkle:version>20261205.021625</sparkle:version>
       <sparkle:shortVersionString>1.0.0</sparkle:shortVersionString>
       <sparkle:minimumSystemVersion>15.0</sparkle:minimumSystemVersion>
       <sparkle:fullReleaseNotesLink>https://github.com/7rulnik/hoardscope/releases/tag/v1.0.0</sparkle:fullReleaseNotesLink>
       <description><![CDATA[<ul><li>Scan a drive or folder once (bulk directory reads on several threads), then browse it in Finder-style columns sorted by size or name, with size bars, the hottest path marked and a Largest Files list.</li><li>Saved scans reopen instantly and catch up with changes from the file-system event log. An open scan keeps itself up to date.</li><li>Regenerable folders (<code>node_modules</code>, Rust <code>target</code>, Swift <code>.build</code>, Xcode DerivedData, package and tool caches, and more) are marked. A filter shows only them, with totals per kind.</li><li>Git repositories, worktrees, bare repositories and <code>.git</code> folders are marked.</li><li>Search across millions of names as you type.</li><li>Move to Trash with Undo, for one item or many (⌘/⇧-click, ⌘A in search results). Quick Look, Reveal in Finder, Copy Path. On volumes without a Trash, delete immediately after confirming.</li><li>&quot;What would deleting free?&quot;: the real space freed, APFS clones and hard links taken into account.</li><li>Drive scans end with the used space the scan can&#x27;t see: the other volumes sharing the disk, snapshots, unreadable folders and purgeable space.</li><li>Network shares: saved scans open instantly and are rescanned in the background.</li><li>Updates itself through Sparkle (Check for Updates… in the app menu); asks before checking automatically. No telemetry.</li><li>Light and dark mode.</li><li><code>dscan</code>, the same engine on the command line.</li></ul>]]></description>
-      <enclosure url="https://github.com/7rulnik/hoardscope/releases/download/v1.0.0/Hoardscope-1.0.0.dmg" type="application/octet-stream" sparkle:edSignature="Fs0Crim6c1MOFsGVcMe35vkf0kfMbQEFT8GaNcw+rjhaCfStacbgv8j7mwVo+YVJ2vRnyA/A5Yp5Zk5v3399Dg==" length="1959936"/>
+      <enclosure url="https://github.com/7rulnik/hoardscope/releases/download/v1.0.0/Hoardscope-1.0.0.dmg" type="application/octet-stream" sparkle:edSignature="Un52qPV+8yYPCe+78yNj1qk8Qm/GSGtGxlwhM7xaM2vheciKAWM1HTMKIfTcwgaZpjJ+YNwX9sFL1tpOnEBPBg==" length="2381419"/>
     </item>
   </channel>
 </rss>
