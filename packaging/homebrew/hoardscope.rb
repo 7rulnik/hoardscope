@@ -12,12 +12,23 @@ cask "hoardscope" do
   desc "Disk space analyzer: scan once, then browse folders by size instantly"
   homepage "https://github.com/7rulnik/hoardscope"
 
-  depends_on macos: ">= :sequoia"
+  livecheck do
+    url :url
+    strategy :github_latest
+  end
 
   # The app updates itself (Sparkle); brew upgrade leaves it alone unless run with --greedy.
   auto_updates true
+  depends_on macos: :sequoia
 
   app "Hoardscope.app"
+
+  zap trash: [
+    "~/Library/Caches/io.github.7rulnik.Hoardscope",
+    "~/Library/HTTPStorages/io.github.7rulnik.Hoardscope",
+    "~/Library/Preferences/io.github.7rulnik.Hoardscope.plist",
+    "~/Library/Saved Application State/io.github.7rulnik.Hoardscope.savedState",
+  ]
 
   caveats <<~EOS
     Hoardscope is signed with the project's own certificate, not notarized by Apple, so macOS
@@ -27,10 +38,4 @@ cask "hoardscope" do
     To see everything on disk, also add Hoardscope under
     System Settings → Privacy & Security → Full Disk Access.
   EOS
-
-  zap trash: [
-    "~/Library/Caches/io.github.7rulnik.Hoardscope",
-    "~/Library/Preferences/io.github.7rulnik.Hoardscope.plist",
-    "~/Library/Saved Application State/io.github.7rulnik.Hoardscope.savedState",
-  ]
 end
