@@ -1,0 +1,437 @@
+import AppKit
+import DiskScan
+import SwiftUI
+
+/// Miller-column browser over a `FileTree`, OmniDiskSweeper / Finder style.
+/// AppKit underneath: view-based `NSTableView`s only build rows that are on screen,
+/// so folders with hundreds of thousands of entries stay instant.
+struct ColumnBrowser: NSViewControllerRepresentable {
+    let model: ScanModel
+    // Passed explicitly so SwiftUI calls `update` whenever one of them changes.
+    let revision: Int
+    let selection: [NodeID]
+    let highlight: Bool
+
+    func makeNSViewController(context: Context) -> ColumnBrowserController {
+        ColumnBrowserController(model: model)
+    }
+
+    func updateNSViewController(_ controller: ColumnBrowserController, context: Context) {
+        controller.sync(revision: revision, selection: selection, highlight: highlight)
+    }
+
+    /// Fill whatever space SwiftUI offers; the Auto Layout fitting size of a scroll view is ~0.
+    func sizeThatFits(_ proposal: ProposedViewSize, nsViewController: ColumnBrowserController,
+                      context: Context) -> CGSize? {
+        CGSize(width: proposal.width ?? 600, height: proposal.height ?? 400)
+    }
+}
+
+final class ColumnBrowserController: NSViewController {
+    static let columnWidth: CGFloat = 300
+
+    let model: ScanModel
+    private let scrollView = NSScrollView()
+    private let document = FlippedView()
+    private var columns: [BrowserColumn] = []
+    private var revision = -1
+    private var laidOutWidth: CGFloat = 0
+    private(set) var highlight = true
+
+    init(model: ScanModel) {
+        self.model = model
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
+
+    override func loadView() {
+        scrollView.hasHorizontalScroller = true
+        scrollView.hasVerticalScroller = false
+        scrollView.verticalScrollElasticity = .none
+        scrollView.autohidesScrollers = true
+        scrollView.drawsBackground = false
+        scrollView.documentView = document
+        view = scrollView
+    }
+
+    override func viewDidLayout() {
+        super.viewDidLayout()
+        layoutColumns()
+        // When the browser narrows (window resize, inspector opening), keep the deepest column in view.
+        if scrollView.frame.width != laidOutWidth {
+            laidOutWidth = scrollView.frame.width
+            scrollToLastColumn()
+        }
+    }
+
+    private func scrollToLastColumn() {
+        if let last = columns.last { document.scrollToVisible(last.container.frame) }
+    }
+
+    /// Fixed-width, full-height columns side by side; plain frames are simpler than constraints here.
+    private func layoutColumns() {
+        let width = Self.columnWidth, height = scrollView.contentSize.height
+        document.frame = NSRect(x: 0, y: 0, width: CGFloat(columns.count) * width, height: height)
+        for (i, column) in columns.enumerated() {
+            column.container.frame = NSRect(x: CGFloat(i) * width, y: 0, width: width, height: height)
+        }
+    }
+
+    /// Brings the columns in line with the model: column *i* lists the *i*-th folder of the selection path.
+    func sync(revision newRevision: Int, selection: [NodeID], highlight newHighlight: Bool) {
+        guard let tree = model.tree else {
+            columns.forEach { $0.container.removeFromSuperview() }
+            columns = []
+            return
+        }
+        let reloadAll = newRevision != revision || newHighlight != highlight
+        revision = newRevision
+        highlight = newHighlight
+
+        let folders = selection.filter(tree.isDirectory)  // only the last element can be a file
+        let hadColumns = columns.count
+        for (i, folder) in folders.enumerated() {
+            if i == columns.count {
+                let column = BrowserColumn(index: i, controller: self)
+                columns.append(column)
+                document.addSubview(column.container)
+                column.show(folder, in: tree)
+            } else if columns[i].folder != folder || reloadAll {
+                columns[i].show(folder, in: tree)
+            }
+            columns[i].setSelected(i + 1 < selection.count ? selection[i + 1] : nil)
+        }
+        while columns.count > folders.count { columns.removeLast().container.removeFromSuperview() }
+
+        if columns.count != hadColumns {
+            layoutColumns()
+            scrollToLastColumn()
+        }
+    }
+
+    // MARK: Events from columns
+
+    func column(_ column: BrowserColumn, selectedRow row: Int) {
+        let base = Array(model.selection.prefix(column.index + 1))
+        if row >= 0, let child = column.child(at: row) {
+            model.select(base + [child])
+        } else {
+            model.select(base)
+        }
+    }
+
+    /// → / double-click: step into the selected folder.
+    func moveRight(from column: BrowserColumn) {
+        sync(revision: model.revision, selection: model.selection, highlight: model.highlightLargest)
+        let next = column.index + 1
+        guard next < columns.count, columns[next].rowCount > 0 else { return }
+        view.window?.makeFirstResponder(columns[next].tableView)
+        if columns[next].tableView.selectedRow < 0 {
+            columns[next].tableView.selectRowIndexes([0], byExtendingSelection: false)
+        }
+    }
+
+    /// ←: back to the parent column, keeping the folder selected there.
+    func moveLeft(from column: BrowserColumn) {
+        guard column.index > 0 else { return }
+        model.select(Array(model.selection.prefix(column.index + 1)))
+        view.window?.makeFirstResponder(columns[column.index - 1].tableView)
+    }
+}
+
+// MARK: - One column
+
+@MainActor
+final class BrowserColumn: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSMenuDelegate {
+    let index: Int
+    let container = NSView()
+    let tableView = ColumnTableView()
+    private(set) var folder: NodeID?
+    private var tree: FileTree?
+    private var children: FileTree.Children?
+    private var folderSize: UInt64 = 0
+    private var isSyncing = false
+    private unowned let controller: ColumnBrowserController
+
+    var rowCount: Int { children?.count ?? 0 }
+    func child(at row: Int) -> NodeID? { children.flatMap { row < $0.count ? $0[row] : nil } }
+
+    init(index: Int, controller: ColumnBrowserController) {
+        self.index = index
+        self.controller = controller
+        super.init()
+
+        let column = NSTableColumn(identifier: .init("name"))
+        column.resizingMask = .autoresizingMask
+        tableView.addTableColumn(column)
+        tableView.headerView = nil
+        tableView.rowHeight = 24
+        tableView.style = .plain
+        tableView.intercellSpacing = NSSize(width: 0, height: 0)
+        tableView.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
+        tableView.backgroundColor = .clear
+        tableView.dataSource = self
+        tableView.delegate = self
+        tableView.target = self
+        tableView.doubleAction = #selector(doubleClicked)
+        tableView.menu = NSMenu()
+        tableView.menu?.delegate = self
+        tableView.onLeft = { [unowned self] in controller.moveLeft(from: self) }
+        tableView.onRight = { [unowned self] in controller.moveRight(from: self) }
+
+        let scroll = ColumnScrollView()
+        scroll.documentView = tableView
+        scroll.hasVerticalScroller = true
+        scroll.horizontalScrollElasticity = .none
+        scroll.autohidesScrollers = true
+        scroll.drawsBackground = false
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+
+        let divider = NSBox()
+        divider.boxType = .separator
+        divider.translatesAutoresizingMaskIntoConstraints = false
+
+        container.addSubview(scroll)
+        container.addSubview(divider)
+        NSLayoutConstraint.activate([
+            scroll.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            scroll.topAnchor.constraint(equalTo: container.topAnchor),
+            scroll.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+            scroll.trailingAnchor.constraint(equalTo: divider.leadingAnchor),
+            divider.topAnchor.constraint(equalTo: container.topAnchor),
+            divider.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+            divider.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            divider.widthAnchor.constraint(equalToConstant: 1),
+        ])
+    }
+
+    func show(_ folder: NodeID, in tree: FileTree) {
+        self.folder = folder
+        self.tree = tree
+        children = tree.children(folder)
+        folderSize = tree.size(folder)
+        isSyncing = true
+        tableView.reloadData()
+        isSyncing = false
+    }
+
+    func setSelected(_ id: NodeID?) {
+        isSyncing = true
+        defer { isSyncing = false }
+        guard let id, let row = children?.firstIndex(of: id) else {
+            tableView.deselectAll(nil)
+            return
+        }
+        if tableView.selectedRow != row { tableView.selectRowIndexes([row], byExtendingSelection: false) }
+        tableView.scrollRowToVisible(row)
+    }
+
+    // MARK: Table
+
+    func numberOfRows(in tableView: NSTableView) -> Int { rowCount }
+
+    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+        guard let tree, let id = child(at: row) else { return nil }
+        let cell = tableView.makeView(withIdentifier: RowView.identifier, owner: nil) as? RowView ?? RowView()
+        let highlight = controller.highlight
+        cell.configure(tree: tree, id: id, parentSize: folderSize,
+                       hotFile: highlight && controller.model.hotFiles.contains(id),
+                       hotFolder: highlight && controller.model.hotFolders.contains(id))
+        return cell
+    }
+
+    func tableViewSelectionDidChange(_ notification: Notification) {
+        guard !isSyncing else { return }
+        controller.column(self, selectedRow: tableView.selectedRow)
+    }
+
+    @objc private func doubleClicked() {
+        guard let tree, let id = child(at: tableView.clickedRow) else { return }
+        if tree.isDirectory(id) { controller.moveRight(from: self) } else { controller.model.open(id) }
+    }
+
+    // MARK: Context menu
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        menu.removeAllItems()
+        guard let id = child(at: tableView.clickedRow) else { return }
+        let model = controller.model
+        menu.addItem(ClosureMenuItem("Reveal in Finder") { model.revealInFinder(id) })
+        menu.addItem(ClosureMenuItem("Open") { model.open(id) })
+        menu.addItem(ClosureMenuItem("Copy Path") { model.copyPath(id) })
+        menu.addItem(.separator())
+        menu.addItem(ClosureMenuItem("Move to Trash") { model.moveToTrash([id]) })
+    }
+}
+
+/// A column's own scroll view only scrolls vertically. Sideways gestures (trackpad swipes,
+/// Shift + mouse wheel) go to the enclosing strip of columns instead; NSScrollView would
+/// otherwise swallow them. The axis is decided once per gesture, so momentum stays consistent.
+final class ColumnScrollView: NSScrollView {
+    private enum Axis { case horizontal, vertical }
+    private var gestureAxis: Axis?
+
+    override func scrollWheel(with event: NSEvent) {
+        let dx = abs(event.scrollingDeltaX), dy = abs(event.scrollingDeltaY)
+        let isGesture = !event.phase.isEmpty || !event.momentumPhase.isEmpty
+        if !isGesture {
+            gestureAxis = dx > dy ? .horizontal : .vertical       // classic mouse wheel: per event
+        } else if event.phase.contains(.mayBegin) || event.phase.contains(.began) {
+            gestureAxis = nil
+        }
+        if gestureAxis == nil, dx != dy {
+            gestureAxis = dx > dy ? .horizontal : .vertical       // first event that moves
+        }
+        if gestureAxis == .horizontal, let strip = superview?.enclosingScrollView {
+            strip.scrollWheel(with: event)
+        } else {
+            super.scrollWheel(with: event)
+        }
+    }
+}
+
+final class FlippedView: NSView {
+    override var isFlipped: Bool { true }
+}
+
+final class ColumnTableView: NSTableView {
+    var onLeft: (() -> Void)?
+    var onRight: (() -> Void)?
+
+    override func keyDown(with event: NSEvent) {
+        switch event.keyCode {
+        case 123: onLeft?()   // ←
+        case 124: onRight?()  // →
+        default: super.keyDown(with: event)
+        }
+    }
+}
+
+final class ClosureMenuItem: NSMenuItem {
+    private let handler: () -> Void
+
+    init(_ title: String, handler: @escaping () -> Void) {
+        self.handler = handler
+        super.init(title: title, action: #selector(run), keyEquivalent: "")
+        target = self
+    }
+
+    @available(*, unavailable) required init(coder: NSCoder) { fatalError() }
+
+    @objc private func run() { handler() }
+}
+
+// MARK: - Row
+
+final class RowView: NSTableCellView {
+    static let identifier = NSUserInterfaceItemIdentifier("row")
+
+    private let bar = NSView()
+    private let icon = NSImageView()
+    private let name = NSTextField(labelWithString: "")
+    private let size = NSTextField(labelWithString: "")
+    private let badge = NSImageView()
+    private let chevron = NSImageView()
+    private var fraction: CGFloat = 0
+    private var barColor = NSColor.clear
+    private var sizeColor = NSColor.secondaryLabelColor
+
+    init() {
+        super.init(frame: .zero)
+        identifier = Self.identifier
+        imageView = icon
+        textField = name
+
+        bar.wantsLayer = true
+        bar.layer?.cornerRadius = 3
+        name.lineBreakMode = .byTruncatingMiddle
+        name.font = .systemFont(ofSize: 13)
+        size.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
+        size.alignment = .right
+        chevron.image = NSImage(systemSymbolName: "chevron.right", accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: 10, weight: .semibold))
+        chevron.contentTintColor = .tertiaryLabelColor
+        badge.symbolConfiguration = .init(pointSize: 11, weight: .regular)
+
+        addSubview(bar)
+        for v in [icon, name, badge, size, chevron] {
+            v.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(v)
+        }
+        name.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        size.setContentCompressionResistancePriority(.required, for: .horizontal)
+        size.setContentHuggingPriority(.required, for: .horizontal)
+        NSLayoutConstraint.activate([
+            icon.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
+            icon.centerYAnchor.constraint(equalTo: centerYAnchor),
+            icon.widthAnchor.constraint(equalToConstant: 16),
+            icon.heightAnchor.constraint(equalToConstant: 16),
+            name.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 6),
+            name.centerYAnchor.constraint(equalTo: centerYAnchor),
+            badge.leadingAnchor.constraint(greaterThanOrEqualTo: name.trailingAnchor, constant: 4),
+            badge.centerYAnchor.constraint(equalTo: centerYAnchor),
+            size.leadingAnchor.constraint(equalTo: badge.trailingAnchor, constant: 4),
+            size.centerYAnchor.constraint(equalTo: centerYAnchor),
+            chevron.leadingAnchor.constraint(equalTo: size.trailingAnchor, constant: 6),
+            chevron.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
+            chevron.centerYAnchor.constraint(equalTo: centerYAnchor),
+            chevron.widthAnchor.constraint(equalToConstant: 8),
+        ])
+    }
+
+    @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
+
+    func configure(tree: FileTree, id: NodeID, parentSize: UInt64, hotFile: Bool, hotFolder: Bool) {
+        let bytes = tree.size(id)
+        let isDirectory = tree.isDirectory(id)
+        let flags = tree.flags(id)
+        name.stringValue = tree.name(id)
+        size.stringValue = Format.bytes(bytes)
+        icon.image = Icons.icon(for: tree.name(id), kind: tree.kind(id))
+        chevron.isHidden = !isDirectory
+        fraction = parentSize > 0 ? CGFloat(Double(bytes) / Double(parentSize)) : 0
+
+        barColor = hotFile ? .systemOrange.withAlphaComponent(0.32) : .labelColor.withAlphaComponent(0.08)
+        sizeColor = hotFile ? .systemOrange : .secondaryLabelColor
+
+        let (symbol, tint): (String?, NSColor) =
+            if flags.contains(.unreadable) { ("lock.fill", .secondaryLabelColor) }
+            else if flags.contains(.dataless) { ("icloud", .secondaryLabelColor) }
+            else if flags.contains(.mountPoint) || flags.contains(.firmlink) { ("arrow.turn.up.right", .secondaryLabelColor) }
+            else if hotFolder { ("flame.fill", .systemOrange) }
+            else { (nil, .clear) }
+        badge.image = symbol.flatMap { NSImage(systemSymbolName: $0, accessibilityDescription: nil) }
+        badge.contentTintColor = tint
+        badge.isHidden = symbol == nil
+        toolTip = flags.contains(.unreadable) ? "Not readable — Full Disk Access is needed"
+            : flags.contains(.dataless) ? "In iCloud, not stored on this Mac"
+            : flags.contains(.mountPoint) ? "Another volume is mounted here (not scanned)"
+            : flags.contains(.firmlink) ? "Firmlink — its contents are counted where they really live"
+            : hotFolder ? "Contains some of the largest files" : nil
+        applyColors()
+        needsLayout = true
+    }
+
+    override var backgroundStyle: NSView.BackgroundStyle {
+        didSet { applyColors() }
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyColors()
+    }
+
+    private func applyColors() {
+        let selected = backgroundStyle == .emphasized
+        size.textColor = selected ? .alternateSelectedControlTextColor : sizeColor
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            bar.layer?.backgroundColor = (selected ? NSColor.white.withAlphaComponent(0.18) : barColor).cgColor
+        }
+    }
+
+    override func layout() {
+        super.layout()
+        bar.frame = NSRect(x: 2, y: 2, width: max(0, (bounds.width - 4) * min(1, fraction)), height: bounds.height - 4)
+    }
+}

@@ -1,0 +1,152 @@
+import AppKit
+import DiskScan
+
+/// End-to-end check of the column browser and Move to Trash against a throwaway folder,
+/// using the real window, table views and key events. Run with `Cleaner --self-test`.
+@MainActor enum SelfTest {
+    static func run(model: ScanModel) async -> Bool {
+        var failures = 0
+        func check(_ ok: Bool, _ what: String) {
+            print(ok ? "  ✔ \(what)" : "  ✘ \(what)")
+            if !ok { failures += 1 }
+        }
+        func settle() async { try? await Task.sleep(for: .milliseconds(250)) }
+
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("cleaner-selftest-\(UUID().uuidString)")
+        func file(_ path: String, _ bytes: Int) throws {
+            let url = root.appendingPathComponent(path)
+            try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            var data = Data(count: bytes)
+            data.withUnsafeMutableBytes { arc4random_buf($0.baseAddress!, bytes) }
+            try data.write(to: url)
+        }
+        do {
+            try file("dirA/big.bin", 2_000_000)
+            try file("dirA/small.bin", 10_000)
+            try file("dirB/mid.bin", 500_000)
+            try file("top.bin", 100_000)
+            try file("deep/d2/d3/d4/d5/leaf.bin", 1_000)
+            for i in 0 ..< 80 { try file("many/f\(i).txt", 1) }
+        } catch {
+            print("fixture: \(error)")
+            return false
+        }
+        defer { try? fm.removeItem(at: root) }
+        var trashed: [URL] = []
+
+        print("Self-test in \(root.path)")
+        model.scan(.folder(root))
+        while model.phase == .scanning { await settle() }
+        await settle()
+        guard let tree = model.tree else { check(false, "scan finished"); return false }
+
+        func tables() -> [ColumnTableView] {
+            var found: [ColumnTableView] = []
+            func walk(_ v: NSView) {
+                if let t = v as? ColumnTableView { found.append(t) }
+                v.subviews.forEach(walk)
+            }
+            NSApp.windows.compactMap(\.contentView).forEach(walk)
+            return found.sorted { $0.convert(NSPoint.zero, to: nil).x < $1.convert(NSPoint.zero, to: nil).x }
+        }
+        func names(_ t: ColumnTableView) -> [String] {
+            (0 ..< t.numberOfRows).compactMap { (t.view(atColumn: 0, row: $0, makeIfNecessary: true) as? NSTableCellView)?.textField?.stringValue }
+        }
+        func key(_ code: UInt16, to table: NSTableView) {
+            let chars = String(UnicodeScalar(code == 124 ? 0xF703 : 0xF702)!)
+            let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                                         windowNumber: table.window?.windowNumber ?? 0, context: nil,
+                                         characters: chars, charactersIgnoringModifiers: chars,
+                                         isARepeat: false, keyCode: code)!
+            table.keyDown(with: event)
+        }
+        func selectedNames() -> [String] { model.selection.dropFirst().map(tree.name) }
+
+        check(tables().count == 1, "one column after scan")
+        check(names(tables()[0]) == ["dirA", "dirB", "many", "top.bin", "deep"], "root column sorted by size: \(names(tables()[0]))")
+
+        tables()[0].selectRowIndexes([0], byExtendingSelection: false)
+        await settle()
+        check(selectedNames() == ["dirA"], "click dirA selects it")
+        check(tables().count == 2 && names(tables()[1]) == ["big.bin", "small.bin"], "dirA opens a second column")
+
+        key(124, to: tables()[0])  // →
+        await settle()
+        check(selectedNames() == ["dirA", "big.bin"], "→ steps into dirA and selects its first item")
+        check(tables()[0].window?.firstResponder === tables()[1], "→ moves focus to the second column")
+
+        key(123, to: tables()[1])  // ←
+        await settle()
+        check(selectedNames() == ["dirA"], "← goes back, keeping dirA selected")
+        check(tables()[0].window?.firstResponder === tables()[0], "← moves focus back")
+
+        let dirA = tree.children(tree.root)[0]
+        let before = tree.size(dirA)
+        guard let small = tree.children(dirA).first(where: { tree.name($0) == "small.bin" }) else {
+            check(false, "small.bin in tree"); return false
+        }
+        model.moveToTrash([small])
+        trashed += model.lastTrashed
+        await settle()
+        check(!fm.fileExists(atPath: root.appendingPathComponent("dirA/small.bin").path), "small.bin is gone from disk")
+        check(model.lastTrashed.count == 1 && fm.fileExists(atPath: model.lastTrashed[0].path), "…and sits in the Trash")
+        check(tree.size(dirA) < before && tree.itemCount(dirA) == 1, "dirA size and count updated without rescan")
+        check(names(tables()[1]) == ["big.bin"], "column shows the change")
+
+        tables()[0].selectRowIndexes([1], byExtendingSelection: false)  // dirB
+        await settle()
+        model.moveSelectionToTrash()
+        trashed += model.lastTrashed
+        await settle()
+        check(!fm.fileExists(atPath: root.appendingPathComponent("dirB").path), "selected folder dirB trashed")
+        check(names(tables()[0]) == ["dirA", "many", "top.bin", "deep"], "root column updated: \(names(tables()[0]))")
+        check(model.selection == [tree.root] && tables().count == 1, "selection falls back to the root")
+        check(!model.largestFiles.contains { tree.name($0) == "mid.bin" }, "largest-files list drops trashed files")
+
+        // Sideways scrolling over a column must move the column strip, not get swallowed by the
+        // column's own (vertical) scroll view.
+        if let leaf = tree.largestFiles(limit: 100).first(where: { tree.name($0) == "leaf.bin" }) {
+            model.reveal(leaf)
+            await settle()
+            let columns = tables()
+            let outer = columns.first?.enclosingScrollView?.superview?.enclosingScrollView
+            check(columns.count == 6, "deep path opens 6 columns")
+            if let outer, let inner = columns.last?.enclosingScrollView {
+                let start = outer.contentView.bounds.origin.x
+                check(start > 0, "strip is scrolled to show the deepest column (x = \(start))")
+                func scroll(_ dx: Int32, _ dy: Int32) {
+                    let cg = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0)!
+                    inner.scrollWheel(with: NSEvent(cgEvent: cg)!)
+                }
+                scroll(300, 0)
+                await settle()
+                let afterSideways = outer.contentView.bounds.origin.x
+                check(afterSideways < start, "sideways scroll over a column moves the strip (x: \(start) → \(afterSideways))")
+                scroll(0, -40)
+                await settle()
+                check(outer.contentView.bounds.origin.x == afterSideways, "vertical scroll leaves the strip alone")
+            }
+        } else {
+            check(false, "leaf.bin found")
+        }
+
+        if let many = tree.children(tree.root).first(where: { tree.name($0) == "many" }) {
+            model.reveal(many)
+            await settle()
+            if let column = tables().last, let inner = column.enclosingScrollView {
+                let cg = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: -200, wheel2: 0, wheel3: 0)!
+                inner.scrollWheel(with: NSEvent(cgEvent: cg)!)
+                await settle()
+                check(column.numberOfRows == 80 && inner.contentView.bounds.origin.y > 0,
+                      "vertical scroll still scrolls inside a long column (y = \(inner.contentView.bounds.origin.y))")
+            }
+        }
+
+        trashed.forEach { try? fm.removeItem(at: $0) }
+        check(!trashed.isEmpty && trashed.allSatisfy { !fm.fileExists(atPath: $0.path) }, "test items removed from the Trash again")
+
+        print(failures == 0 ? "PASS" : "FAIL (\(failures))")
+        return failures == 0
+    }
+}

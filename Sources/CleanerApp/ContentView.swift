@@ -1,0 +1,329 @@
+import DiskScan
+import SwiftUI
+
+struct ContentView: View {
+    @Bindable var model: ScanModel
+    @State private var showLargest = true
+    @State private var targets = ScanTarget.available()
+
+    var body: some View {
+        content
+            .navigationTitle(model.target?.name ?? "Cleaner")
+            .navigationSubtitle(subtitle)
+            .toolbar { toolbar }
+            .inspector(isPresented: inspectorShown) {
+                LargestFilesView(model: model)
+                    .inspectorColumnWidth(min: 260, ideal: 340, max: 520)
+            }
+            .alert("Couldn’t move to Trash", isPresented: Binding(
+                get: { model.errorMessage != nil }, set: { if !$0 { model.errorMessage = nil } }
+            )) {
+                Button("OK") {}
+            } message: {
+                Text(model.errorMessage ?? "")
+            }
+    }
+
+    @ViewBuilder private var content: some View {
+        switch model.phase {
+        case .idle:
+            StartView(model: model, targets: targets)
+        case .scanning:
+            ScanningView(model: model)
+        case .failed(let message):
+            ContentUnavailableView {
+                Label("Scan failed", systemImage: "exclamationmark.triangle")
+            } description: {
+                Text(message)
+            } actions: {
+                Button("Try Again") { model.rescan() }
+                Button("Choose Another Folder…") { model.chooseFolderAndScan() }
+            }
+        case .ready:
+            VStack(spacing: 0) {
+                if let tree = model.tree, !tree.stats.unreadable.isEmpty, !model.hasFullDiskAccess {
+                    FullDiskAccessNotice(unreadable: tree.stats.unreadable.count)
+                    Divider()
+                }
+                ColumnBrowser(model: model, revision: model.revision,
+                              selection: model.selection, highlight: model.highlightLargest)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                Divider()
+                StatusBar(model: model)
+            }
+        }
+    }
+
+    private var inspectorShown: Binding<Bool> {
+        Binding(get: { showLargest && model.phase == .ready }, set: { showLargest = $0 })
+    }
+
+    private var subtitle: String {
+        guard model.phase == .ready, let tree = model.tree else { return "" }
+        _ = model.revision
+        return "\(Format.bytes(tree.size(tree.root))) · \(tree.itemCount(tree.root).formatted()) files"
+            + " · scanned in \(Format.duration(tree.stats.duration))"
+    }
+
+    @ToolbarContentBuilder private var toolbar: some ToolbarContent {
+        ToolbarItem(placement: .navigation) {
+            Menu {
+                ForEach(targets) { target in
+                    Button { model.scan(target) } label: { Label(target.name, systemImage: target.systemImage) }
+                }
+                Divider()
+                Button("Choose Folder…") { model.chooseFolderAndScan() }
+            } label: {
+                Label("Scan", systemImage: "internaldrive")
+            }
+            .help("Choose what to scan")
+        }
+        ToolbarItemGroup(placement: .primaryAction) {
+            Button { model.rescan() } label: { Label("Rescan", systemImage: "arrow.clockwise") }
+                .help("Scan again")
+                .disabled(model.target == nil || model.phase == .scanning)
+            Toggle(isOn: $model.highlightLargest) { Label("Highlight Largest", systemImage: "flame") }
+                .help("Tint the \(ScanModel.hotFileCount) largest files and flag the folders that contain them")
+            Button { model.moveSelectionToTrash() } label: { Label("Move to Trash", systemImage: "trash") }
+                .help("Move the selected item to the Trash (⌘⌫)")
+                .disabled(model.selectedNode == nil)
+            Button { showLargest.toggle() } label: { Label("Largest Files", systemImage: "sidebar.right") }
+                .help("Show or hide the largest files")
+                .disabled(model.phase != .ready)
+        }
+    }
+}
+
+// MARK: - Start
+
+struct StartView: View {
+    let model: ScanModel
+    let targets: [ScanTarget]
+
+    var body: some View {
+        VStack(spacing: 22) {
+            VStack(spacing: 6) {
+                Image(systemName: "chart.bar.doc.horizontal")
+                    .font(.system(size: 44, weight: .light))
+                    .foregroundStyle(.secondary)
+                Text("What should Cleaner look at?")
+                    .font(.title2.weight(.semibold))
+                Text("One scan, then browse instantly — sizes are kept in memory.")
+                    .foregroundStyle(.secondary)
+            }
+            VStack(spacing: 8) {
+                ForEach(targets) { target in
+                    Button { model.scan(target) } label: { TargetRow(target: target) }
+                        .buttonStyle(.plain)
+                }
+                Button("Choose Folder…") { model.chooseFolderAndScan() }
+                    .padding(.top, 4)
+            }
+            .frame(maxWidth: 380)
+            if !model.hasFullDiskAccess {
+                FullDiskAccessNotice(unreadable: nil)
+                    .frame(maxWidth: 480)
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+            }
+        }
+        .padding(40)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+private struct TargetRow: View {
+    let target: ScanTarget
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: target.systemImage)
+                .font(.title2)
+                .frame(width: 30)
+                .foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(target.name).font(.headline)
+                if let used = target.usedBytes, let total = target.totalBytes {
+                    Text("\(Format.bytes(used)) of \(Format.bytes(total)) used")
+                        .font(.caption).foregroundStyle(.secondary)
+                    ProgressView(value: Double(used), total: Double(max(total, 1)))
+                        .progressViewStyle(.linear)
+                        .controlSize(.small)
+                } else {
+                    Text((target.path as NSString).abbreviatingWithTildeInPath)
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            Spacer()
+            Image(systemName: "chevron.right").foregroundStyle(.tertiary)
+        }
+        .padding(12)
+        .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 10))
+        .contentShape(RoundedRectangle(cornerRadius: 10))
+    }
+}
+
+struct FullDiskAccessNotice: View {
+    /// Number of unreadable entries from a finished scan, or nil before scanning.
+    let unreadable: Int?
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "lock.shield")
+                .font(.title3)
+                .foregroundStyle(.orange)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(unreadable.map { "\($0.formatted()) folders couldn’t be read" } ?? "Full Disk Access is off")
+                    .font(.headline)
+                Text("macOS hides parts of Library (Mail, Messages, Safari, other apps’ data) unless Cleaner has Full Disk Access, so totals can be incomplete. Grant it in Privacy & Security, then rescan.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer()
+            Button("Open Privacy Settings…") { Privacy.openFullDiskAccessSettings() }
+        }
+        .padding(12)
+        .background(.orange.opacity(0.08))
+    }
+}
+
+// MARK: - Scanning
+
+struct ScanningView: View {
+    let model: ScanModel
+
+    var body: some View {
+        VStack(spacing: 16) {
+            if let fraction = model.estimatedFraction {
+                ProgressView(value: fraction).frame(width: 340)
+            } else {
+                ProgressView().controlSize(.large)
+            }
+            Text("Scanning \(model.target?.name ?? "")…")
+                .font(.title3.weight(.semibold))
+            TimelineView(.periodic(from: .now, by: 0.2)) { context in
+                let elapsed = model.scanStarted.map { ContinuousClock.now - $0 } ?? .zero
+                Text("\(model.scannedEntries.formatted()) items · \(Format.bytes(model.scannedBytes)) · \(Format.duration(elapsed))")
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+            }
+            Button("Cancel") { model.cancelScan() }
+                .keyboardShortcut(.cancelAction)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+// MARK: - Status bar
+
+struct StatusBar: View {
+    let model: ScanModel
+
+    var body: some View {
+        HStack(spacing: 8) {
+            if let tree = model.tree {
+                let _ = model.revision
+                let id = model.selectedNode ?? tree.root
+                Image(nsImage: Icons.icon(for: tree.name(id), kind: tree.kind(id)))
+                Text(model.displayPath(id))
+                    .lineLimit(1)
+                    .truncationMode(.head)
+                    .textSelection(.enabled)
+                Spacer(minLength: 16)
+                Text(details(tree, id))
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+        }
+        .font(.callout)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+    }
+
+    private func details(_ tree: FileTree, _ id: NodeID) -> String {
+        var parts = ["\(Format.bytes(tree.size(id))) on disk"]
+        if tree.logicalSize(id) != tree.size(id) { parts.append("\(Format.bytes(tree.logicalSize(id))) logical") }
+        if tree.isDirectory(id) { parts.append("\(tree.itemCount(id).formatted()) files") }
+        return parts.joined(separator: " · ")
+    }
+}
+
+// MARK: - Largest files
+
+struct LargestFilesView: View {
+    let model: ScanModel
+
+    var body: some View {
+        let _ = model.revision
+        VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Largest Files").font(.headline)
+                if let scope = model.largestScope {
+                    Text("in \(model.displayName(scope))")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            Divider()
+            List(model.largestFiles, id: \.self, selection: Binding(
+                get: { model.selectedNode }, set: { if let id = $0 { model.reveal(id) } }
+            )) { id in
+                LargestFileRow(model: model, id: id)
+                    .contextMenu {
+                        Button("Reveal in Finder") { model.revealInFinder(id) }
+                        Button("Copy Path") { model.copyPath(id) }
+                        Divider()
+                        Button("Move to Trash") { model.moveToTrash([id]) }
+                    }
+            }
+            .listStyle(.inset)
+            .overlay {
+                if model.largestFiles.isEmpty {
+                    Text("No files here").foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+}
+
+private struct LargestFileRow: View {
+    let model: ScanModel
+    let id: NodeID
+
+    var body: some View {
+        if let tree = model.tree {
+            HStack(spacing: 8) {
+                Image(nsImage: Icons.icon(for: tree.name(id), kind: tree.kind(id)))
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(tree.name(id))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Text(location(tree))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.head)
+                }
+                Spacer(minLength: 8)
+                Text(Format.bytes(tree.size(id)))
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.vertical, 2)
+        }
+    }
+
+    /// Folder of the file, relative to the list's scope.
+    private func location(_ tree: FileTree) -> String {
+        guard let parent = tree.parent(id) else { return "" }
+        let scope = model.largestScope ?? tree.root
+        if parent == scope { return "here" }
+        let scopePath = tree.path(scope), parentPath = tree.path(parent)
+        return parentPath.hasPrefix(scopePath + "/") ? String(parentPath.dropFirst(scopePath.count + 1)) : model.displayPath(parent)
+    }
+}
