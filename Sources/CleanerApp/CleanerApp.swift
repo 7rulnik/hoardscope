@@ -21,6 +21,8 @@ struct CleanerApp: App {
                 Button("Rescan") { model.rescan() }
                     .keyboardShortcut("r")
                     .disabled(model.target == nil || model.phase == .scanning)
+                Button("Close Scan") { Task { await model.closeScan() } }
+                    .disabled(model.phase != .ready)
             }
             CommandGroup(replacing: .undoRedo) {
                 Button(model.undoTitle) { model.undo() }
@@ -66,6 +68,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, @preconcurrency QLPrev
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        model.saveNow()  // so the next launch reopens this scan instantly
+    }
 
     // MARK: Quick Look — the app delegate is at the end of every responder chain, so the panel
     // finds its controller here wherever focus is.

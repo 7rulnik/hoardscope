@@ -60,6 +60,7 @@ public enum Scanner {
                             progress: ScanProgress = .init()) throws -> FileTree {
         let clock = ContinuousClock()
         let start = clock.now
+        let eventID = TreeWatcher.currentEventID  // changes from here on may be missing from the scan
 
         guard let resolvedC = realpath(path, nil) else { throw ScanError.cannotOpen(path, errno: errno) }
         let rootPath = String(cString: resolvedC)
@@ -99,6 +100,7 @@ public enum Scanner {
             stats.duration = clock.now - start
             stats.finalizeDuration = clock.now - scanned
         }
+        tree.eventID = eventID
         return tree
     }
 

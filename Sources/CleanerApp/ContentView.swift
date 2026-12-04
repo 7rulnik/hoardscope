@@ -30,6 +30,12 @@ struct ContentView: View {
             StartView(model: model, targets: targets)
         case .scanning:
             ScanningView(model: model)
+        case .loading:
+            VStack(spacing: 12) {
+                ProgressView().controlSize(.large)
+                Text("Opening saved scan of \(model.target?.name ?? "")…").font(.title3.weight(.semibold))
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         case .failed(let message):
             ContentUnavailableView {
                 Label("Scan failed", systemImage: "exclamationmark.triangle")
@@ -61,15 +67,17 @@ struct ContentView: View {
     private var subtitle: String {
         guard model.phase == .ready, let tree = model.tree else { return "" }
         _ = model.revision
-        return "\(Format.bytes(tree.size(tree.root))) · \(tree.itemCount(tree.root).formatted()) files"
-            + " · scanned in \(Format.duration(tree.stats.duration))"
+        let status = model.isCatchingUp || model.isRefreshing ? "updating…"
+            : model.loadedFromCache ? "opened from saved scan · up to date"
+            : "scanned in \(Format.duration(tree.stats.duration))"
+        return "\(Format.bytes(tree.size(tree.root))) · \(tree.itemCount(tree.root).formatted()) files · \(status)"
     }
 
     @ToolbarContentBuilder private var toolbar: some ToolbarContent {
         ToolbarItem(placement: .navigation) {
             Menu {
                 ForEach(targets) { target in
-                    Button { model.scan(target) } label: { Label(target.name, systemImage: target.systemImage) }
+                    Button { model.open(target) } label: { Label(target.name, systemImage: target.systemImage) }
                 }
                 Divider()
                 Button("Choose Folder…") { model.chooseFolderAndScan() }
@@ -80,7 +88,7 @@ struct ContentView: View {
         }
         ToolbarItemGroup(placement: .primaryAction) {
             Button { model.rescan() } label: { Label("Rescan", systemImage: "arrow.clockwise") }
-                .help("Scan again")
+                .help("Scan again from scratch (the tree already follows changes on disk)")
                 .disabled(model.target == nil || model.phase == .scanning)
             Toggle(isOn: $model.highlightLargest) { Label("Highlight Largest", systemImage: "flame") }
                 .help("Tint the \(ScanModel.hotFileCount) largest files and flag the folders that contain them")
@@ -113,7 +121,7 @@ struct StartView: View {
             }
             VStack(spacing: 8) {
                 ForEach(targets) { target in
-                    Button { model.scan(target) } label: { TargetRow(target: target) }
+                    Button { model.open(target) } label: { TargetRow(target: target) }
                         .buttonStyle(.plain)
                 }
                 Button("Choose Folder…") { model.chooseFolderAndScan() }
@@ -151,6 +159,11 @@ private struct TargetRow: View {
                 } else {
                     Text((target.path as NSString).abbreviatingWithTildeInPath)
                         .font(.caption).foregroundStyle(.secondary)
+                }
+                if let saved = ScanStore.savedDate(forTarget: target.path) {
+                    Text("Saved scan from \(saved.formatted(.relative(presentation: .named))) · opens instantly")
+                        .font(.caption)
+                        .foregroundStyle(.tint)
                 }
             }
             Spacer()

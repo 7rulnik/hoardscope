@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import DiskScan
 import Observation
 import Quartz
@@ -48,6 +49,41 @@ struct ScanTarget: Identifiable, Hashable {
     }
 }
 
+/// Where scans are saved between launches: one LZ4 file per scanned root, in Caches.
+enum ScanStore {
+    static let directory: URL = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent(Bundle.main.bundleIdentifier ?? "Cleaner", isDirectory: true)
+        .appendingPathComponent("Scans", isDirectory: true)
+
+    /// Same spelling the scanner uses for its root (symlinks resolved).
+    static func canonical(_ path: String) -> String {
+        guard let resolved = realpath(path, nil) else { return path }
+        defer { free(resolved) }
+        return String(cString: resolved)
+    }
+
+    static func url(forRoot rootPath: String) -> URL {
+        let digest = SHA256.hash(data: Data(rootPath.utf8)).prefix(12).map { String(format: "%02x", $0) }.joined()
+        return directory.appendingPathComponent("\(digest).cleanerscan")
+    }
+
+    static func savedDate(forTarget path: String) -> Date? {
+        let attributes = try? FileManager.default.attributesOfItem(atPath: url(forRoot: canonical(path)).path)
+        return attributes?[.modificationDate] as? Date
+    }
+
+    private static func stripDataVolume(_ path: String) -> String {
+        path.hasPrefix("/System/Volumes/Data/") ? String(path.dropFirst("/System/Volumes/Data".count)) : path
+    }
+
+    /// Our own saves land here; events for it must not trigger refreshes (and new saves).
+    static func contains(_ path: String) -> Bool {
+        let base = stripDataVolume(directory.path)
+        let p = stripDataVolume(path)
+        return p == base || p.hasPrefix(base + "/")
+    }
+}
+
 enum Privacy {
     /// Full Disk Access can't be queried directly, so list a folder that Unix permissions allow
     /// everyone to read and only TCC blocks (EPERM, never a prompt). The per-user TCC folder is
@@ -75,7 +111,7 @@ enum Privacy {
 
 @MainActor @Observable
 final class ScanModel {
-    enum Phase: Equatable { case idle, scanning, ready, failed(String) }
+    enum Phase: Equatable { case idle, scanning, loading, ready, failed(String) }
 
     static let hotFileCount = 50
     static let largestListCount = 100
@@ -133,27 +169,46 @@ final class ScanModel {
     /// "What would deleting this free?" results, per item, kept until the item changes.
     private(set) var reclaimable: [NodeID: Reclaimable] = [:]
 
+    /// The tree came from a saved scan rather than a scan just now.
+    private(set) var loadedFromCache = false
+    /// Replaying file-system events that happened since the saved scan.
+    private(set) var isCatchingUp = false
+    private var watcher: TreeWatcher?
+    /// Highest FSEvents ID received; becomes the tree's `eventID` once its refreshes are applied.
+    private var pendingEventID: UInt64 = 0
+    private var isDirty = false
+    private var saveTask: Task<Void, Never>?
+    private var loadToken: UUID?
+
     var selectedNode: NodeID? { selection.count > 1 ? selection.last : nil }
 
     // MARK: Scanning
 
+    /// Opens `target`: instantly from its saved scan if there is one (then catches up with what
+    /// changed since), otherwise with a full scan.
+    func open(_ target: ScanTarget) {
+        let url = ScanStore.url(forRoot: ScanStore.canonical(target.path))
+        guard FileManager.default.fileExists(atPath: url.path) else { return scan(target) }
+        reset(for: target)
+        phase = .loading
+        let token = UUID()
+        loadToken = token
+        Task {
+            let result = await Task.detached(priority: .userInitiated) { Result { try FileTree.read(from: url) } }.value
+            guard loadToken == token else { return }
+            switch result {
+            case .success(let tree):
+                install(tree, fromCache: true)
+            case .failure:
+                try? FileManager.default.removeItem(at: url)  // unreadable or from another version
+                scan(target)
+            }
+        }
+    }
+
+    /// A full scan from scratch.
     func scan(_ target: ScanTarget) {
-        cancelScan()
-        self.target = target
-        tree = nil
-        pendingRefresh = [:]
-        pendingReveal = nil
-        reclaimable = [:]
-        undoManager.removeAllActions()
-        undoChanged()
-        selection = []
-        largestScope = nil
-        largestFiles = []
-        hotFiles = []
-        hotFolders = []
-        scannedEntries = 0
-        scannedBytes = 0
-        hasFullDiskAccess = Privacy.hasFullDiskAccess
+        reset(for: target)
         phase = .scanning
 
         let progress = ScanProgress()
@@ -175,7 +230,7 @@ final class ScanModel {
             guard self.progress === progress else { return }  // superseded or cancelled
             switch result {
             case .success(let tree):
-                install(tree)
+                install(tree, fromCache: false)
             case .failure(let error):
                 if let e = error as? ScanError, case .cancelled = e { phase = .idle } else { phase = .failed("\(error)") }
             }
@@ -191,7 +246,43 @@ final class ScanModel {
         progress = nil
         scanTask?.cancel()
         scanTask = nil
-        if phase == .scanning { phase = .idle }
+        loadToken = nil
+        if phase == .scanning || phase == .loading { phase = .idle }
+    }
+
+    /// Back to the start screen; the scan is saved first so reopening it is instant.
+    func closeScan() async {
+        saveTask?.cancel()
+        await save()
+        reset(for: nil)
+        phase = .idle
+    }
+
+    private func reset(for target: ScanTarget?) {
+        if isDirty, let tree {  // keep the outgoing tree's latest state
+            let snapshot = tree.snapshot(), url = ScanStore.url(forRoot: tree.rootPath)
+            Task.detached(priority: .utility) { try? snapshot.write(to: url) }
+        }
+        isDirty = false
+        saveTask?.cancel()
+        cancelScan()
+        stopWatching()
+        self.target = target
+        tree = nil
+        loadedFromCache = false
+        pendingRefresh = [:]
+        pendingReveal = nil
+        reclaimable = [:]
+        undoManager.removeAllActions()
+        undoChanged()
+        selection = []
+        largestScope = nil
+        largestFiles = []
+        hotFiles = []
+        hotFolders = []
+        scannedEntries = 0
+        scannedBytes = 0
+        hasFullDiskAccess = Privacy.hasFullDiskAccess
     }
 
     func chooseFolderAndScan() {
@@ -202,13 +293,84 @@ final class ScanModel {
         if panel.runModal() == .OK, let url = panel.url { scan(.folder(url)) }
     }
 
-    private func install(_ tree: FileTree) {
+    private func install(_ tree: FileTree, fromCache: Bool) {
         self.tree = tree
+        loadedFromCache = fromCache
         selection = [tree.root]
         largestScope = tree.root
         revision += 1
         refreshDerived()
         phase = .ready
+        startWatching(tree)
+        if !fromCache {
+            isDirty = true
+            saveSoon(after: .zero)
+        }
+    }
+
+    // MARK: Keeping up with the disk
+
+    /// Watches the scanned folder from the tree's event ID on: first replays what changed since
+    /// (while the app was closed, or during the scan), then follows live changes.
+    private func startWatching(_ tree: FileTree) {
+        stopWatching()
+        isCatchingUp = true
+        pendingEventID = tree.eventID
+        watcher = TreeWatcher(path: tree.rootPath, since: tree.eventID) { [weak self] event in
+            Task { @MainActor in self?.handle(event, from: tree) }
+        }
+        if watcher == nil { isCatchingUp = false }
+    }
+
+    private func stopWatching() {
+        watcher?.stop()
+        watcher = nil
+        isCatchingUp = false
+    }
+
+    private func handle(_ event: TreeWatcher.Event, from source: FileTree) {
+        guard let tree, tree === source else { return }
+        switch event {
+        case .changed(let changes, let upTo):
+            pendingEventID = max(pendingEventID, upTo)
+            let work = tree.directoriesToRefresh(for: changes.filter { !ScanStore.contains($0.path) })
+            for item in work { scheduleRefresh([item.directory], deep: item.deep) }
+            if pendingRefresh.isEmpty, refreshTask == nil { tree.eventID = pendingEventID }
+        case .historyDone:
+            isCatchingUp = false
+        case .rescanNeeded:
+            rescan()
+        }
+    }
+
+    // MARK: Saving
+
+    private func saveSoon(after delay: Duration = .seconds(60)) {
+        saveTask?.cancel()
+        saveTask = Task {
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled else { return }
+            await save()
+        }
+    }
+
+    /// Writes the current tree in the background (it is snapshotted first, so the UI keeps going).
+    func save() async {
+        guard let tree, isDirty else { return }
+        isDirty = false
+        let snapshot = tree.snapshot(), url = ScanStore.url(forRoot: tree.rootPath)
+        do {
+            try await Task.detached(priority: .utility) { try snapshot.write(to: url) }.value
+        } catch {
+            isDirty = true
+        }
+    }
+
+    /// For app termination, where there is no time for a background task.
+    func saveNow() {
+        guard let tree, isDirty else { return }
+        try? tree.write(to: ScanStore.url(forRoot: tree.rootPath))
+        isDirty = false
     }
 
     private func refreshDerived() {
@@ -375,6 +537,8 @@ final class ScanModel {
             }
             treeChanged()
         }
+        // Everything received so far is applied now.
+        if let tree { tree.eventID = max(tree.eventID, pendingEventID) }
     }
 
     /// After any in-place change: drop selection entries that no longer exist, update derived lists.
@@ -396,6 +560,8 @@ final class ScanModel {
         }
         revision += 1
         refreshDerived()
+        isDirty = true
+        saveSoon()
     }
 
     // MARK: Space freed by deleting

@@ -1,5 +1,7 @@
+import Foundation
+
 /// Index of a node inside a `FileTree`. Stable for the lifetime of the tree.
-public struct NodeID: Hashable, Comparable, Sendable {
+public struct NodeID: Hashable, Comparable, Sendable, Codable {
     public let rawValue: Int32
     init(_ rawValue: Int32) { self.rawValue = rawValue }
     var index: Int { Int(rawValue) }
@@ -53,7 +55,8 @@ struct RawNode {
     var flags: NodeFlags = []
 }
 
-public struct ScanStats: Sendable {
+public struct ScanStats: Sendable, Codable {
+    public var scannedAt = Date()
     public var duration: Duration = .zero
     public var finalizeDuration: Duration = .zero
     public var directories = 0
@@ -79,6 +82,9 @@ public struct ScanStats: Sendable {
 public final class FileTree: @unchecked Sendable {
     public let rootPath: String
     public internal(set) var stats: ScanStats
+    /// FSEvents ID the tree reflects: everything that happened before it is included. Set at scan
+    /// start; advance it as file-system events are applied, and resume watching from it.
+    public var eventID: UInt64 = 0
 
     var nodes: ContiguousArray<RawNode>
     var names: ContiguousArray<UInt8>

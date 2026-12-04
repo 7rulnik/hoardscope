@@ -208,6 +208,35 @@ import Quartz
                   "…but deleting it frees one copy: \(String(describing: model.reclaimable[clones]))")
         }
 
+        // Saved scans: Close Scan saves; a change made while closed is caught up from FSEvents history
+        // when reopening (which loads the saved file instead of scanning); live changes follow.
+        let rootPath = tree.rootPath
+        let cacheURL = ScanStore.url(forRoot: rootPath)
+        if let target = model.target {
+            await model.closeScan()
+            check(model.phase == .idle && fm.fileExists(atPath: cacheURL.path), "Close Scan saves the scan")
+            try? file("dirA/offline.bin", 250_000)
+            try? await Task.sleep(for: .milliseconds(1500))
+            let opening = ContinuousClock.now
+            model.open(target)
+            await waitFor { model.phase == .ready }
+            check(model.loadedFromCache, "reopening loads the saved scan (\(ContinuousClock.now - opening))")
+            if let reopened = model.tree {
+                let offline = rootPath + "/dirA/offline.bin", live = rootPath + "/dirA/live.bin"
+                await waitFor { reopened.node(atPath: offline) != nil && !model.isRefreshing && !model.isCatchingUp }
+                check(reopened.node(atPath: offline) != nil, "a change made while closed is caught up from FSEvents history")
+                try? file("dirA/live.bin", 120_000)
+                await waitFor { reopened.node(atPath: live) != nil && !model.isRefreshing }
+                check(reopened.node(atPath: live) != nil, "a live change shows up without rescanning")
+                let fresh = try? Scanner.scan(rootPath)
+                check(fresh.map { reopened.size(reopened.root) == $0.size($0.root)
+                    && reopened.itemCount(reopened.root) == $0.itemCount($0.root) } == true,
+                      "the kept-up-to-date tree matches a fresh scan")
+                check(tables().first.map(names)?.first == "dirA", "columns show the updated tree")
+            }
+        }
+        try? fm.removeItem(at: cacheURL)
+
         trashed.forEach { try? fm.removeItem(at: $0) }
         check(!trashed.isEmpty && trashed.allSatisfy { !fm.fileExists(atPath: $0.path) }, "test items removed from the Trash again")
 

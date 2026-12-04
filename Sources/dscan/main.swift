@@ -11,11 +11,15 @@ usage: dscan [path] [options]
   -r, --reclaimable   also measure bytes freed on delete (clone/snapshot aware)
   -x, --cross-mounts  descend into other mounted volumes
   -q, --quiet         print stats only
+      --save FILE     write the scan to FILE (timed)
+      --load FILE     read a saved scan instead of scanning (timed)
+      --watch         print file-system events under path until interrupted
 """
 
 var path = "."
 var options = ScanOptions()
 var depth = 1, width = 12, top = 20, quiet = false
+var saveFile: String?, loadFile: String?, watch = false
 
 var args = CommandLine.arguments.dropFirst()
 @MainActor func intArg(_ flag: String) -> Int {
@@ -35,6 +39,9 @@ while let arg = args.popFirst() {
     case "-r", "--reclaimable": options.reclaimableSizes = true
     case "-x", "--cross-mounts": options.crossMountPoints = true
     case "-q", "--quiet": quiet = true
+    case "--save": saveFile = args.popFirst() ?? { fail("--save needs a file") }()
+    case "--load": loadFile = args.popFirst() ?? { fail("--load needs a file") }()
+    case "--watch": watch = true
     case "-h", "--help": print(usage); exit(0)
     default:
         if arg.hasPrefix("-") { fail("unknown option \(arg)") }
@@ -45,6 +52,22 @@ while let arg = args.popFirst() {
 func bytes(_ b: UInt64) -> String { ByteCountFormatter.string(fromByteCount: Int64(b), countStyle: .file) }
 func seconds(_ d: Duration) -> Double { Double(d.components.seconds) + Double(d.components.attoseconds) / 1e18 }
 func pad(_ s: String, _ n: Int) -> String { String(repeating: " ", count: max(0, n - s.count)) + s }
+
+if watch {
+    let root = URL(fileURLWithPath: path).resolvingSymlinksInPath().path
+    print("watching \(root) (events since now; Ctrl-C to stop)")
+    let watcher = TreeWatcher(path: root) { event in
+        switch event {
+        case .changed(let changes, let upTo):
+            for c in changes { print("  \(c.recursive ? "recursive " : "")\(c.path)  (id \(upTo))") }
+        case .historyDone: print("  [history done]")
+        case .rescanNeeded: print("  [rescan needed]")
+        }
+        fflush(stdout)
+    }
+    if watcher == nil { fail("could not watch \(root)") }
+    withExtendedLifetime(watcher) { dispatchMain() }
+}
 
 // Live progress on stderr while the scan runs.
 let progress = ScanProgress()
@@ -61,7 +84,19 @@ let ticker: DispatchSourceTimer? = isatty(STDERR_FILENO) != 0 ? {
 
 let tree: FileTree
 do {
-    tree = try Scanner.scan(path, options: options, progress: progress)
+    if let loadFile {
+        let started = ContinuousClock.now
+        tree = try FileTree.read(from: URL(fileURLWithPath: loadFile))
+        FileHandle.standardError.write(Data("loaded in \(ContinuousClock.now - started)\n".utf8))
+    } else {
+        tree = try Scanner.scan(path, options: options, progress: progress)
+    }
+    if let saveFile {
+        let started = ContinuousClock.now
+        try tree.write(to: URL(fileURLWithPath: saveFile))
+        let size = (try? FileManager.default.attributesOfItem(atPath: saveFile)[.size] as? Int) ?? 0
+        FileHandle.standardError.write(Data("saved \(bytes(UInt64(size))) in \(ContinuousClock.now - started)\n".utf8))
+    }
 } catch {
     ticker?.cancel()
     FileHandle.standardError.write(Data("\r\u{1B}[Kdscan: \(error)\n".utf8))
