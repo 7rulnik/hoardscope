@@ -208,6 +208,23 @@ final class ScanModel {
     }
     private(set) var searchResult: SearchResult?
     private(set) var isSearching = false
+    /// Show only folders their tools recreate (node_modules, build output, caches), whole scan.
+    var showRegenerable = false {
+        didSet {
+            guard showRegenerable != oldValue else { return }
+            regenerableGroup = nil
+            regenerableOverview = []
+            scheduleSearch()
+        }
+    }
+    /// Narrows the regenerable list to one kind of folder.
+    var regenerableGroup: KnownFolder? {
+        didSet { if regenerableGroup != oldValue { scheduleSearch() } }
+    }
+    /// Totals per kind for the whole regenerable list, kept while one kind is picked.
+    private(set) var regenerableOverview: [KnownFolderGroup] = []
+    /// Results replace the columns while searching or filtering.
+    var isFiltering: Bool { !searchText.isEmpty || showRegenerable }
     private var searchTask: Task<Void, Never>?
     nonisolated static let searchLimit = 500
 
@@ -377,6 +394,7 @@ final class ScanModel {
         self.target = target
         tree = nil
         searchText = ""
+        showRegenerable = false
         loadedFromCache = false
         contentsAsOf = nil
         revalidationStarted = nil
@@ -762,21 +780,23 @@ final class ScanModel {
     private func scheduleSearch() {
         searchTask?.cancel()
         let query = searchText.trimmingCharacters(in: .whitespaces)
-        guard let tree, !query.isEmpty else {
+        guard let tree, !query.isEmpty || showRegenerable else {
             searchResult = nil
             isSearching = false
             return
         }
         isSearching = true
+        let regenerable = showRegenerable, group = regenerableGroup
         searchTask = Task {
             try? await Task.sleep(for: .milliseconds(80))
             guard !Task.isCancelled else { return }
             let snapshot = tree.snapshot()
             let result = await Task.detached(priority: .userInitiated) {
-                snapshot.search(query, limit: Self.searchLimit)
+                snapshot.search(query, regenerableOnly: regenerable, group: group, limit: Self.searchLimit)
             }.value
             guard !Task.isCancelled, self.tree === tree else { return }
             searchResult = result
+            if regenerable, group == nil { regenerableOverview = result?.groups ?? [] }
             isSearching = false
         }
     }
@@ -784,6 +804,7 @@ final class ScanModel {
     /// Leaves search and shows `id` in the columns.
     func showInColumns(_ id: NodeID) {
         searchText = ""
+        showRegenerable = false
         reveal(id)
     }
 

@@ -15,12 +15,13 @@ usage: dscan [path] [options]
       --load FILE     read a saved scan instead of scanning (timed)
       --watch         print file-system events under path until interrupted
       --search TEXT   find names containing TEXT (timed), largest first
+      --regenerable   list regenerable folders (node_modules, build output, caches) with totals
 """
 
 var path = "."
 var options = ScanOptions()
 var depth = 1, width = 12, top = 20, quiet = false
-var saveFile: String?, loadFile: String?, watch = false, searchText: String?
+var saveFile: String?, loadFile: String?, watch = false, searchText: String?, regenerable = false
 
 var args = CommandLine.arguments.dropFirst()
 @MainActor func intArg(_ flag: String) -> Int {
@@ -43,6 +44,7 @@ while let arg = args.popFirst() {
     case "--save": saveFile = args.popFirst() ?? { fail("--save needs a file") }()
     case "--load": loadFile = args.popFirst() ?? { fail("--load needs a file") }()
     case "--watch": watch = true
+    case "--regenerable": regenerable = true
     case "--search": searchText = args.popFirst() ?? { fail("--search needs text") }()
     case "-h", "--help": print(usage); exit(0)
     default:
@@ -129,11 +131,15 @@ if !s.unreadable.isEmpty {
     for id in s.unreadable.prefix(5) { print("    \(tree.path(id))") }
     if s.unreadable.count > 5 { print("    …") }
 }
-if let searchText {
+if searchText != nil || regenerable {
+    let query = searchText ?? ""
     let snapshot = tree.snapshot()
-    _ = snapshot.search(searchText)  // warm up (page in the tables)
-    guard let r = snapshot.search(searchText, limit: top) else { fail("empty search") }
-    print("\nSearch \"\(searchText)\": \(r.totalMatches.formatted()) matches (\(r.nestedMatches.formatted()) more inside them)"
+    _ = snapshot.search(query, regenerableOnly: regenerable)  // warm up (page in the tables)
+    guard let r = snapshot.search(query, regenerableOnly: regenerable, limit: top) else { fail("empty search") }
+    for g in r.groups {
+        print("\(pad(bytes(g.bytes), 10))  \(g.folder.title) (\(g.count.formatted()))")
+    }
+    print("\nSearch \"\(query)\"\(regenerable ? " (regenerable)" : ""): \(r.totalMatches.formatted()) matches (\(r.nestedMatches.formatted()) more inside them)"
         + " · \(bytes(r.totalBytes)) · \(r.duration)")
     for id in r.matches { print("\(pad(bytes(tree.size(id)), 10))  \(tree.path(id))") }
     exit(0)

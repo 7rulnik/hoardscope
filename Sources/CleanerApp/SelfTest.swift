@@ -41,6 +41,7 @@ import Quartz
             try file("top.bin", 100_000)
             try file("deep/d2/d3/d4/d5/leaf.bin", 1_000)
             for i in 0 ..< 80 { try file("many/f\(i).txt", 1) }
+            try file("deep/node_modules/m.js", 1_000)
             try file("clones/orig.bin", 20_000)
             guard clonefile(root.appendingPathComponent("clones/orig.bin").path,
                             root.appendingPathComponent("clones/copy.bin").path, 0) == 0 else {
@@ -269,6 +270,19 @@ import Quartz
                   "Return shows the result in the columns")
         } else {
             check(false, "results list present")
+        }
+
+        // Regenerable filter: lists folders tools recreate, with totals per kind; a result opens in columns.
+        model.showRegenerable = true
+        await waitFor { model.searchResult != nil && !model.isSearching }
+        let regenerable = model.searchResult?.matches.map(tree.path) ?? []
+        check(regenerable == [tree.rootPath + "/deep/node_modules"], "Regenerable lists node_modules: \(regenerable)")
+        check(model.regenerableOverview.map(\.folder.title) == ["JavaScript packages"], "…with a total per kind")
+        if let nm = model.searchResult?.matches.first {
+            model.showInColumns(nm)
+            await settle()
+            check(!model.showRegenerable && model.selectedNode == nm && !tables().isEmpty,
+                  "a regenerable folder opens in the columns")
         }
 
         // "What would deleting free?" counts a clone pair once, not twice.

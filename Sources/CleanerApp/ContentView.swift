@@ -11,7 +11,8 @@ struct ContentView: View {
             .navigationTitle(model.target?.name ?? "Cleaner")
             .navigationSubtitle(subtitle)
             .toolbar { toolbar }
-            .searchable(text: $model.searchText, placement: .toolbar, prompt: "Search names")
+            .searchable(text: $model.searchText, placement: .toolbar,
+                        prompt: model.showRegenerable ? "Filter by name" : "Search names")
             .inspector(isPresented: inspectorShown) {
                 LargestFilesView(model: model)
                     .inspectorColumnWidth(min: 260, ideal: 340, max: 520)
@@ -61,7 +62,7 @@ struct ContentView: View {
                     FullDiskAccessNotice(unreadable: tree.stats.unreadable.count)
                     Divider()
                 }
-                if model.searchText.isEmpty {
+                if !model.isFiltering {
                     ColumnBrowser(model: model, revision: model.revision, selection: model.selection,
                                   highlight: model.highlightLargest, sortOrder: model.sortOrder)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -125,6 +126,11 @@ struct ContentView: View {
             }
             .pickerStyle(.segmented)
             .help("Sort columns by size or by name")
+            Toggle(isOn: $model.showRegenerable) {
+                Label("Regenerable", systemImage: "arrow.triangle.2.circlepath")
+            }
+            .help("Show only folders their tools recreate: node_modules, build output, caches")
+            .disabled(model.phase != .ready)
             Button { model.rescan() } label: { Label("Rescan", systemImage: "arrow.clockwise") }
                 .help("Scan again from scratch (the tree already follows changes on disk)")
                 .disabled(model.target == nil || model.phase == .scanning)
@@ -380,6 +386,10 @@ struct SearchResultsView: View {
     var body: some View {
         let _ = model.revision
         VStack(spacing: 0) {
+            if model.showRegenerable {
+                RegenerableHeader(model: model)
+                Divider()
+            }
             HStack(spacing: 8) {
                 if let r = model.searchResult {
                     Text(summary(r)).monospacedDigit()
@@ -399,14 +409,20 @@ struct SearchResultsView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             .overlay {
                 if let r = model.searchResult, r.totalMatches == 0 {
-                    ContentUnavailableView.search(text: r.query)
+                    if model.showRegenerable && r.query.isEmpty {
+                        ContentUnavailableView("No regenerable folders", systemImage: "checkmark.circle",
+                                               description: Text("Nothing here that tools recreate on their own."))
+                    } else {
+                        ContentUnavailableView.search(text: r.query)
+                    }
                 }
             }
         }
     }
 
     private func summary(_ r: SearchResult) -> String {
-        var s = "\(r.totalMatches.formatted()) \(r.totalMatches == 1 ? "match" : "matches") · \(Format.bytes(r.totalBytes))"
+        let noun = model.showRegenerable ? (r.totalMatches == 1 ? "folder" : "folders") : (r.totalMatches == 1 ? "match" : "matches")
+        var s = "\(r.totalMatches.formatted()) \(noun) · \(Format.bytes(r.totalBytes))"
         if r.nestedMatches > 0 { s += " · \(r.nestedMatches.formatted()) more inside them" }
         if r.totalMatches > r.matches.count { s += " · showing the largest \(r.matches.count)" }
         return s
@@ -427,6 +443,53 @@ struct SearchResultsView: View {
             rows.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
         }
         return rows
+    }
+}
+
+/// Total of what tools can recreate, and one chip per kind of folder to narrow the list.
+private struct RegenerableHeader: View {
+    let model: ScanModel
+
+    var body: some View {
+        let groups = model.regenerableOverview
+        let total = groups.reduce(UInt64(0)) { $0 + $1.bytes }
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: "arrow.triangle.2.circlepath").foregroundStyle(.secondary)
+                Text("\(Format.bytes(total)) in folders their tools can recreate")
+                    .font(.headline)
+                Spacer()
+                if model.regenerableGroup != nil {
+                    Button("Show All") { model.regenerableGroup = nil }.buttonStyle(.link)
+                }
+            }
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(groups, id: \.folder) { group in
+                        let selected = model.regenerableGroup == group.folder
+                        let tint = Color(nsColor: Icons.color(for: group.folder))
+                        Button {
+                            model.regenerableGroup = selected ? nil : group.folder
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: Icons.symbolName(for: group.folder)).foregroundStyle(tint)
+                                Text(group.folder.title)
+                                Text(Format.bytes(group.bytes)).foregroundStyle(.secondary).monospacedDigit()
+                            }
+                            .font(.callout)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .background(selected ? tint.opacity(0.22) : Color.secondary.opacity(0.1), in: Capsule())
+                            .overlay(Capsule().strokeBorder(selected ? tint : .clear, lineWidth: 1))
+                        }
+                        .buttonStyle(.plain)
+                        .help("\(group.count.formatted()) folders. \(group.folder.regenerate)")
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
     }
 }
 

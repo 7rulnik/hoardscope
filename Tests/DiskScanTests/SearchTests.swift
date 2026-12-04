@@ -48,6 +48,36 @@ import Testing
         #expect(r.totalBytes == tree.size(tree.root))
     }
 
+    @Test func regenerableOnlyListsKnownFoldersWithTotalsPerKind() throws {
+        let fx = try Fixture()
+        try fx.dir("web/node_modules/a/node_modules")
+        try fx.file("web/node_modules/a/node_modules/x.js", bytes: 200_000)
+        try fx.file("web/package.json", bytes: 100)
+        try fx.dir("api/node_modules")
+        try fx.file("api/node_modules/y.js", bytes: 50_000)
+        try fx.dir("rs/target/debug")
+        try fx.file("rs/Cargo.toml", bytes: 100)
+        try fx.file("rs/target/debug/app", bytes: 400_000)
+        try fx.dir("photos/target")  // not a Rust project: not regenerable
+        try fx.file("photos/target/img.jpg", bytes: 300_000)
+        let tree = try Scanner.scan(fx.root)
+        let snap = tree.snapshot()
+
+        let all = try #require(snap.search("", regenerableOnly: true))
+        #expect(Set(all.matches.map(tree.path)) == [fx.root + "/web/node_modules", fx.root + "/api/node_modules",
+                                                   fx.root + "/rs/target"])
+        #expect(all.nestedMatches == 1)  // node_modules inside node_modules
+        #expect(all.groups.map(\.folder.title) == ["Rust build artifacts", "JavaScript packages"])
+        #expect(all.groups.map(\.count) == [1, 2])
+        #expect(all.totalBytes == all.groups.map(\.bytes).reduce(0, +))
+
+        let rust = try #require(snap.search("", regenerableOnly: true, group: all.groups[0].folder))
+        #expect(rust.matches.map(tree.name) == ["target"])
+        let byName = try #require(snap.search("node", regenerableOnly: true))
+        #expect(byName.totalMatches == 2 && byName.groups.count == 1)
+        #expect(snap.search("", regenerableOnly: false) == nil)
+    }
+
     @Test func removedNodesAreNotFoundAndLimitIsRespected() throws {
         let fx = try Fixture()
         for i in 0 ..< 30 { try fx.file("log-\(i).txt", bytes: 1_000 * (i + 1)) }

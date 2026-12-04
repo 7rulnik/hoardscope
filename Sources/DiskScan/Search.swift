@@ -12,17 +12,31 @@ public struct SearchResult: Sendable {
     /// Combined size of the non-nested matches — nothing is counted twice.
     public let totalBytes: UInt64
     public let duration: Duration
+    /// Regenerable-only searches: the matches per kind of folder, largest total first.
+    public let groups: [KnownFolderGroup]
+}
+
+public struct KnownFolderGroup: Sendable, Hashable {
+    public let folder: KnownFolder
+    public let count: Int
+    public let bytes: UInt64
 }
 
 extension TreeSnapshot {
     /// Searches names for `query`. Runs on any thread: a snapshot is immutable.
-    /// Returns nil for an empty query or when `isCancelled` turns true midway.
-    public func search(_ query: String, limit: Int = 500,
-                       isCancelled: @escaping @Sendable () -> Bool = { false }) -> SearchResult? {
+    ///
+    /// With `regenerableOnly`, only well-known regenerable folders match (node_modules, Rust target,
+    /// caches, … — see `FileTree.knownFolder`), optionally just one `group`; the query then narrows
+    /// them by name and may be empty. Returns nil for an empty plain search or when `isCancelled`
+    /// turns true midway.
+    public func search(_ query: String, regenerableOnly: Bool = false, group: KnownFolder? = nil,
+                       limit: Int = 500, isCancelled: @escaping @Sendable () -> Bool = { false }) -> SearchResult? {
         let started = ContinuousClock.now
         let needle = query.precomposedStringWithCanonicalMapping.lowercased()
-        guard !needle.isEmpty else { return nil }
+        guard !needle.isEmpty || regenerableOnly else { return nil }
         let needleBytes = Array(needle.utf8)
+        // Classification reads names, children and siblings: a read-only tree over the same tables.
+        let view = FileTree(rootPath: rootPath, nodes: nodes, names: names, order: order, stats: stats)
         let count = nodes.count
         var matched = [Bool](repeating: false, count: count)
 
@@ -40,7 +54,12 @@ extension TreeSnapshot {
                             if node.flags.contains(.removed) { continue }
                             let start = Int(node.nameOffset)
                             let name = UnsafeBufferPointer(rebasing: names[start ..< start + Int(node.nameLength)])
-                            if Self.name(name, contains: needleBytes, needle) { matched[i] = true }
+                            if !needleBytes.isEmpty, !Self.name(name, contains: needleBytes, needle) { continue }
+                            if regenerableOnly {
+                                guard node.kind == .directory, let known = view.knownFolder(NodeID(Int32(i))),
+                                      group == nil || known == group else { continue }
+                            }
+                            matched[i] = true
                         }
                     }
                 }
@@ -66,8 +85,25 @@ extension TreeSnapshot {
             bytes &+= nodes[i].allocSize
             top.offer(Int32(i), size: nodes[i].allocSize)
         }
+        var groups: [KnownFolder: (count: Int, bytes: UInt64)] = [:]
+        if regenerableOnly {
+            for i in 1 ..< max(1, count) where matched[i] {
+                var p = Int(nodes[i].parent)
+                var isNested = false
+                while p > 0 {
+                    if matched[p] { isNested = true; break }
+                    p = Int(nodes[p].parent)
+                }
+                guard !isNested, let known = view.knownFolder(NodeID(Int32(i))) else { continue }
+                groups[known, default: (0, 0)].count += 1
+                groups[known, default: (0, 0)].bytes &+= nodes[i].allocSize
+            }
+        }
+        let groupList = groups.map { KnownFolderGroup(folder: $0.key, count: $0.value.count, bytes: $0.value.bytes) }
+            .sorted { $0.bytes > $1.bytes }
         return SearchResult(query: query, matches: top.sortedDescending().map(NodeID.init), totalMatches: total,
-                            nestedMatches: nested, totalBytes: bytes, duration: ContinuousClock.now - started)
+                            nestedMatches: nested, totalBytes: bytes, duration: ContinuousClock.now - started,
+                            groups: groupList)
     }
 
     /// `needleBytes` is the lowercased, precomposed query as UTF-8.

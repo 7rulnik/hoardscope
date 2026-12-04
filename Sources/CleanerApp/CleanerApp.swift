@@ -121,6 +121,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, @preconcurrency QLPrev
 ///   --snapshot <png>      save a PNG of the window (after the scan, if any), then quit
 ///   --reveal-largest      (with --scan) select the largest file once the scan is done
 ///   --search <text>       (with --scan) search names once the scan is done
+///   --regenerable         (with --scan) turn on the Regenerable filter once the scan is done
 ///   --self-test           drive the real UI on a temporary folder (navigation, Move to Trash), then quit
 enum LaunchOptions {
     @MainActor static func apply(to model: ScanModel) async {
@@ -147,6 +148,7 @@ enum LaunchOptions {
             model.reveal(file)
         }
         if let query = value("--search") { model.searchText = query }
+        if args.contains("--regenerable") { model.showRegenerable = true }
         guard let snapshot = value("--snapshot") else { return }
         try? await Task.sleep(for: .seconds(1))
         if !snapshotMainWindow(to: snapshot) { FileHandle.standardError.write(Data("snapshot failed\n".utf8)) }
