@@ -16,7 +16,7 @@ struct CleanerApp: App {
         .defaultSize(width: 1180, height: 720)
         .commands {
             CommandGroup(replacing: .newItem) {
-                Button("Scan Folder…") { model.chooseFolderAndScan() }
+                Button("Open Folder…") { model.chooseFolderAndScan() }
                     .keyboardShortcut("o")
                 Button("Rescan") { model.rescan() }
                     .keyboardShortcut("r")

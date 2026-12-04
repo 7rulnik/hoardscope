@@ -276,7 +276,21 @@ import Quartz
         check(model.contentsAsOf.map { Date().timeIntervalSince($0) < 30 } == true, "…which updates its \"as of\" time")
         await model.closeScan()
 
-        try? fm.removeItem(at: cacheURL)
+        // Recent folders: what was opened is listed, and opening a chosen folder again (as
+        // Choose Folder… does) uses its saved scan instead of rescanning.
+        let folder = ScanTarget.folder(root)
+        check(RecentScans.load().first?.path == folder.path || RecentScans.load().contains { $0.path == rootPath },
+              "opened folders are remembered")
+        check(RecentScans.targets(excluding: []).contains { ScanStore.canonical($0.path) == rootPath },
+              "…and offered on the start screen")
+        model.open(folder)
+        await waitFor { model.phase == .ready }
+        check(model.loadedFromCache, "opening a chosen folder again uses its saved scan")
+        await model.closeScan()
+        RecentScans.forget(folder.path)
+        RecentScans.forget(rootPath)
+        check(!RecentScans.load().contains { ScanStore.canonical($0.path) == rootPath } && !fm.fileExists(atPath: cacheURL.path),
+              "forgetting a folder drops it and deletes its saved scan")
 
         trashed.forEach { try? fm.removeItem(at: $0) }
         check(!trashed.isEmpty && trashed.allSatisfy { !fm.fileExists(atPath: $0.path) }, "test items removed from the Trash again")

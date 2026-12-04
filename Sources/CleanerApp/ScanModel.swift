@@ -96,6 +96,50 @@ enum ScanStore {
     }
 }
 
+/// Folders opened before, newest first — so their saved scans can be reopened from the start screen.
+/// A small index next to the saved scans: the scans themselves are too big to read just for a list.
+enum RecentScans {
+    struct Entry: Codable, Hashable {
+        var path: String
+        var name: String
+        var lastOpened: Date
+    }
+
+    static let limit = 10
+    private static var url: URL { ScanStore.directory.appendingPathComponent("recent.json") }
+
+    static func load() -> [Entry] {
+        guard let data = try? Data(contentsOf: url) else { return [] }
+        return (try? JSONDecoder().decode([Entry].self, from: data)) ?? []
+    }
+
+    static func record(_ target: ScanTarget) {
+        var entries = load().filter { $0.path != target.path }
+        entries.insert(Entry(path: target.path, name: target.name, lastOpened: Date()), at: 0)
+        save(Array(entries.prefix(limit)))
+    }
+
+    /// Drops the folder from the list and deletes its saved scan.
+    static func forget(_ path: String) {
+        save(load().filter { $0.path != path })
+        try? FileManager.default.removeItem(at: ScanStore.url(forRoot: ScanStore.canonical(path)))
+    }
+
+    /// Recent folders worth offering: still there, still saved, and not already one of `shown`.
+    static func targets(excluding shown: [ScanTarget]) -> [ScanTarget] {
+        let shownPaths = Set(shown.map { ScanStore.canonical($0.path) })
+        return load()
+            .filter { !shownPaths.contains(ScanStore.canonical($0.path)) }
+            .filter { FileManager.default.fileExists(atPath: $0.path) && ScanStore.savedDate(forTarget: $0.path) != nil }
+            .map { ScanTarget.folder(URL(fileURLWithPath: $0.path)) }
+    }
+
+    private static func save(_ entries: [Entry]) {
+        try? FileManager.default.createDirectory(at: ScanStore.directory, withIntermediateDirectories: true)
+        try? JSONEncoder().encode(entries).write(to: url, options: .atomic)
+    }
+}
+
 enum Privacy {
     /// Full Disk Access can't be queried directly, so list a folder that Unix permissions allow
     /// everyone to read and only TCC blocks (EPERM, never a prompt). The per-user TCC folder is
@@ -225,6 +269,7 @@ final class ScanModel {
     func open(_ target: ScanTarget) {
         let url = ScanStore.url(forRoot: ScanStore.canonical(target.path))
         guard FileManager.default.fileExists(atPath: url.path) else { return scan(target) }
+        RecentScans.record(target)
         reset(for: target)
         phase = .loading
         let token = UUID()
@@ -244,6 +289,7 @@ final class ScanModel {
 
     /// A full scan from scratch.
     func scan(_ target: ScanTarget) {
+        RecentScans.record(target)
         reset(for: target)
         phase = .scanning
 
@@ -332,8 +378,8 @@ final class ScanModel {
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
-        panel.prompt = "Scan"
-        if panel.runModal() == .OK, let url = panel.url { scan(.folder(url)) }
+        panel.prompt = "Open"
+        if panel.runModal() == .OK, let url = panel.url { open(.folder(url)) }
     }
 
     private func install(_ tree: FileTree, fromCache: Bool) {

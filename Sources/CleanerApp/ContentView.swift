@@ -95,6 +95,14 @@ struct ContentView: View {
                 ForEach(targets) { target in
                     Button { model.open(target) } label: { Label(target.name, systemImage: target.systemImage) }
                 }
+                let recents = RecentScans.targets(excluding: targets)
+                if !recents.isEmpty {
+                    Section("Recent Folders") {
+                        ForEach(recents) { target in
+                            Button { model.open(target) } label: { Label(target.name, systemImage: target.systemImage) }
+                        }
+                    }
+                }
                 Divider()
                 Button("Choose Folder…") { model.chooseFolderAndScan() }
             } label: {
@@ -123,6 +131,7 @@ struct ContentView: View {
 struct StartView: View {
     let model: ScanModel
     let targets: [ScanTarget]
+    @State private var recents: [ScanTarget] = []
 
     var body: some View {
         VStack(spacing: 22) {
@@ -140,10 +149,28 @@ struct StartView: View {
                     Button { model.open(target) } label: { TargetRow(target: target) }
                         .buttonStyle(.plain)
                 }
+                if !recents.isEmpty {
+                    Text("Recent Folders")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.top, 8)
+                    ForEach(recents) { target in
+                        Button { model.open(target) } label: { TargetRow(target: target) }
+                            .buttonStyle(.plain)
+                            .contextMenu {
+                                Button("Remove from Recents and Delete Saved Scan") {
+                                    RecentScans.forget(target.path)
+                                    recents = RecentScans.targets(excluding: targets)
+                                }
+                            }
+                    }
+                }
                 Button("Choose Folder…") { model.chooseFolderAndScan() }
                     .padding(.top, 4)
             }
             .frame(maxWidth: 380)
+            .onAppear { recents = RecentScans.targets(excluding: targets) }
             if !model.hasFullDiskAccess {
                 FullDiskAccessNotice(unreadable: nil)
                     .frame(maxWidth: 480)
