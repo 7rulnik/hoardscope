@@ -26,7 +26,7 @@ struct Batch {
 final class DirectoryReader {
     private let attrList: UnsafeMutablePointer<attrlist>
     private let buffer: UnsafeMutableRawBufferPointer
-    private let options: UInt64
+    private var options: UInt64
     private let reclaimable: Bool
 
     init(reclaimable: Bool, bufferSize: Int = 256 * 1024) {
@@ -57,9 +57,19 @@ final class DirectoryReader {
     /// Entries read before an error are kept. Does not close `fd`.
     func read(fd: Int32, into batch: inout Batch) -> Int32 {
         let base = buffer.baseAddress!
+        var consumed = false
         while true {
             let count = getattrlistbulk(fd, attrList, base, buffer.count, options)
+            if count < 0, errno == EINVAL, !consumed, options != 0 {
+                // A volume that rejects the extended (APFS clone) attributes outright: carry on
+                // without them — sizes then fall back to the allocated size — and start over.
+                attrList.pointee.forkattr = 0
+                options = 0
+                lseek(fd, 0, SEEK_SET)
+                continue
+            }
             if count < 0 { return errno }
+            consumed = true
             if count == 0 { return 0 }
             var entry = base
             for _ in 0 ..< count {

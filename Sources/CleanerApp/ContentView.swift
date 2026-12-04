@@ -15,6 +15,15 @@ struct ContentView: View {
                 LargestFilesView(model: model)
                     .inspectorColumnWidth(min: 260, ideal: 340, max: 520)
             }
+            .alert("Delete immediately?", isPresented: Binding(
+                get: { model.pendingDelete != nil }, set: { if !$0 { model.cancelPendingDelete() } }
+            ), presenting: model.pendingDelete) { request in
+                Button("Delete", role: .destructive) { model.deleteImmediately(request) }
+                Button("Cancel", role: .cancel) {}
+            } message: { request in
+                Text("\(ListFormatter.localizedString(byJoining: request.names.map { "“\($0)”" })) can’t be moved "
+                    + "to the Trash on this volume. Delete permanently? This can’t be undone.")
+            }
             .alert("Couldn’t move to Trash", isPresented: Binding(
                 get: { model.errorMessage != nil }, set: { if !$0 { model.errorMessage = nil } }
             )) {
@@ -67,9 +76,16 @@ struct ContentView: View {
     private var subtitle: String {
         guard model.phase == .ready, let tree = model.tree else { return "" }
         _ = model.revision
-        let status = model.isCatchingUp || model.isRefreshing ? "updating…"
-            : model.loadedFromCache ? "opened from saved scan · up to date"
-            : "scanned in \(Format.duration(tree.stats.duration))"
+        let status: String
+        if model.target?.isNetwork == true {
+            // Can't be watched: say how current it is instead of claiming "up to date".
+            let asOf = model.contentsAsOf.map { $0.formatted(date: .omitted, time: .shortened) } ?? "?"
+            status = model.isRefreshing ? "network share · rescanning…" : "network share · as of \(asOf)"
+        } else {
+            status = model.isCatchingUp || model.isRefreshing ? "updating…"
+                : model.loadedFromCache ? "opened from saved scan · up to date"
+                : "scanned in \(Format.duration(tree.stats.duration))"
+        }
         return "\(Format.bytes(tree.size(tree.root))) · \(tree.itemCount(tree.root).formatted()) files · \(status)"
     }
 
@@ -151,7 +167,8 @@ private struct TargetRow: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(target.name).font(.headline)
                 if let used = target.usedBytes, let total = target.totalBytes {
-                    Text("\(Format.bytes(used)) of \(Format.bytes(total)) used")
+                    // A share reports its server volume's space, which may hold more than this share.
+                    Text("\(Format.bytes(used)) of \(Format.bytes(total)) used\(target.isNetwork ? " on the server" : "")")
                         .font(.caption).foregroundStyle(.secondary)
                     ProgressView(value: Double(used), total: Double(max(total, 1)))
                         .progressViewStyle(.linear)
@@ -161,7 +178,8 @@ private struct TargetRow: View {
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 if let saved = ScanStore.savedDate(forTarget: target.path) {
-                    Text("Saved scan from \(saved.formatted(.relative(presentation: .named))) · opens instantly")
+                    Text("Saved \(saved.formatted(.relative(presentation: .named))) · opens instantly"
+                        + (target.isNetwork ? ", then rescans" : ""))
                         .font(.caption)
                         .foregroundStyle(.tint)
                 }

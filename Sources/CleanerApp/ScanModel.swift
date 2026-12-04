@@ -12,18 +12,29 @@ struct ScanTarget: Identifiable, Hashable {
     /// Bytes in use on the volume, when known — drives the progress estimate.
     var usedBytes: UInt64?
     var totalBytes: UInt64?
+    /// On a network share. Changes made on the server (or by other computers) produce no
+    /// file-system events on this Mac, so such scans can't be kept up to date by watching.
+    var isNetwork = false
     var id: String { path }
+
+    static let networkImage = "externaldrive.connected.to.line.below"
+
+    static func isOnNetworkVolume(_ url: URL) -> Bool {
+        (try? url.resourceValues(forKeys: [.volumeIsLocalKey]).volumeIsLocal) == false
+    }
 
     static let dataVolume = "/System/Volumes/Data"
 
     static func folder(_ url: URL) -> ScanTarget {
         let path = url.standardizedFileURL.path
-        return ScanTarget(name: path == "/" ? "/" : url.lastPathComponent, path: path, systemImage: "folder")
+        let network = isOnNetworkVolume(url)
+        return ScanTarget(name: path == "/" ? "/" : url.lastPathComponent, path: path,
+                          systemImage: network ? networkImage : "folder", isNetwork: network)
     }
 
     static func available() -> [ScanTarget] {
         let keys: Set<URLResourceKey> = [.volumeNameKey, .volumeIsRootFileSystemKey, .volumeIsInternalKey,
-                                         .volumeTotalCapacityKey, .volumeAvailableCapacityKey]
+                                         .volumeIsLocalKey, .volumeTotalCapacityKey, .volumeAvailableCapacityKey]
         var volumes: [ScanTarget] = []
         let urls = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: Array(keys),
                                                          options: [.skipHiddenVolumes]) ?? []
@@ -38,9 +49,10 @@ struct ScanTarget: Identifiable, Hashable {
                 volumes.insert(ScanTarget(name: v.volumeName ?? "Macintosh HD", path: path,
                                           systemImage: "internaldrive", usedBytes: used, totalBytes: total), at: 0)
             } else {
+                let network = v.volumeIsLocal == false
+                let image = network ? networkImage : v.volumeIsInternal == true ? "internaldrive" : "externaldrive"
                 volumes.append(ScanTarget(name: v.volumeName ?? url.lastPathComponent, path: url.path,
-                                          systemImage: v.volumeIsInternal == true ? "internaldrive" : "externaldrive",
-                                          usedBytes: used, totalBytes: total))
+                                          systemImage: image, usedBytes: used, totalBytes: total, isNetwork: network))
             }
         }
         let home = ScanTarget(name: "Home", path: NSHomeDirectory(), systemImage: "house")
@@ -177,6 +189,24 @@ final class ScanModel {
 
     /// The tree came from a saved scan rather than a scan just now.
     private(set) var loadedFromCache = false
+    /// When the tree's contents were last read from disk in full (network shares, which can't be watched).
+    private(set) var contentsAsOf: Date?
+    private var revalidationStarted: Date?
+
+    /// Items the Trash refused (e.g. on a network share): waiting for "Delete Immediately" or Cancel.
+    struct PendingDelete: Identifiable {
+        let id = UUID()
+        let nodes: [NodeID]
+        let names: [String]
+    }
+    private(set) var pendingDelete: PendingDelete?
+    /// How Move to Trash talks to the file system; the self-test swaps it to simulate a volume
+    /// without a Trash.
+    var trashItem: (URL) throws -> URL? = { url in
+        var trashed: NSURL?
+        try FileManager.default.trashItem(at: url, resultingItemURL: &trashed)
+        return trashed as URL?
+    }
     /// Replaying file-system events that happened since the saved scan.
     private(set) var isCatchingUp = false
     private var watcher: TreeWatcher?
@@ -280,6 +310,9 @@ final class ScanModel {
         self.target = target
         tree = nil
         loadedFromCache = false
+        contentsAsOf = nil
+        revalidationStarted = nil
+        pendingDelete = nil
         pendingRefresh = [:]
         pendingReveal = nil
         reclaimable = [:]
@@ -311,7 +344,16 @@ final class ScanModel {
         revision += 1
         refreshDerived()
         phase = .ready
-        startWatching(tree)
+        contentsAsOf = tree.stats.scannedAt
+        if target?.isNetwork == true {
+            // Nothing to listen to: show the saved scan right away and re-read it in the background.
+            if fromCache {
+                revalidationStarted = Date()
+                scheduleRefresh([tree.root], deep: true, urgent: false)
+            }
+        } else {
+            startWatching(tree)
+        }
         if !fromCache {
             isDirty = true
             saveSoon(after: .zero)
@@ -432,20 +474,23 @@ final class ScanModel {
         var failures: [String] = []
         var records: [TrashRecord] = []
         lastTrashed = []
+        var noTrash: [NodeID] = []
         for id in ids where id != tree.root && !tree.isRemoved(id) {
             let url = URL(fileURLWithPath: tree.path(id))
             do {
-                var trashed: NSURL?
-                try FileManager.default.trashItem(at: url, resultingItemURL: &trashed)
+                let trashed = try trashItem(url)
                 if let trashed, let parent = tree.parent(id) {
-                    lastTrashed.append(trashed as URL)
-                    records.append(TrashRecord(parent: parent, name: tree.name(id), original: url, trashed: trashed as URL))
+                    lastTrashed.append(trashed)
+                    records.append(TrashRecord(parent: parent, name: tree.name(id), original: url, trashed: trashed))
                 }
                 tree.remove(id)
+            } catch where Self.trashUnavailable(error, at: url) {
+                noTrash.append(id)
             } catch {
                 failures.append("\(url.lastPathComponent): \(error.localizedDescription)")
             }
         }
+        if !noTrash.isEmpty { pendingDelete = PendingDelete(nodes: noTrash, names: noTrash.map(tree.name)) }
         treeChanged()
         if !records.isEmpty {
             undoManager.registerUndo(withTarget: self) { model in
@@ -456,6 +501,36 @@ final class ScanModel {
         }
         if !failures.isEmpty { errorMessage = failures.joined(separator: "\n") }
     }
+
+    /// The volume has no Trash to move to (typical for network shares), as opposed to e.g. a
+    /// permission problem that deleting wouldn't solve either.
+    static func trashUnavailable(_ error: Error, at url: URL) -> Bool {
+        let e = error as NSError
+        if e.domain == NSCocoaErrorDomain, e.code == NSFeatureUnsupportedError { return true }
+        if let posix = e.userInfo[NSUnderlyingErrorKey] as? NSError, posix.domain == NSPOSIXErrorDomain,
+           posix.code == Int(ENOTSUP) || posix.code == Int(EXDEV) { return true }
+        return ScanTarget.isOnNetworkVolume(url)
+    }
+
+    /// The confirmed fallback when the Trash isn't available. Can't be undone.
+    func deleteImmediately(_ request: PendingDelete) {
+        pendingDelete = nil
+        guard let tree else { return }
+        var failures: [String] = []
+        for id in request.nodes where !tree.isRemoved(id) {
+            let url = URL(fileURLWithPath: tree.path(id))
+            do {
+                try FileManager.default.removeItem(at: url)
+                tree.remove(id)
+            } catch {
+                failures.append("\(url.lastPathComponent): \(error.localizedDescription)")
+            }
+        }
+        treeChanged()
+        if !failures.isEmpty { errorMessage = failures.joined(separator: "\n") }
+    }
+
+    func cancelPendingDelete() { pendingDelete = nil }
 
     private static func trashActionName(_ count: Int) -> String {
         count == 1 ? "Move to Trash" : "Move \(count) Items to Trash"
@@ -555,6 +630,11 @@ final class ScanModel {
         }
         // Everything received so far is applied now.
         if let tree { tree.eventID = max(tree.eventID, pendingEventID) }
+        if let started = revalidationStarted {
+            revalidationStarted = nil
+            contentsAsOf = started
+            treeChanged()
+        }
     }
 
     /// A change nobody is waiting for (file-system events): the tree itself is already updated, but
@@ -577,7 +657,16 @@ final class ScanModel {
         deferredTreeUpdate?.cancel()
         deferredTreeUpdate = nil
         guard let tree else { return }
-        if let cut = selection.firstIndex(where: tree.isRemoved) { selection = Array(selection[..<cut]) }
+        if let cut = selection.firstIndex(where: tree.isRemoved) {
+            // Refreshed folders get new nodes; follow the same names down so the columns stay put.
+            var path = Array(selection[..<cut])
+            for name in selection[cut...].map(tree.name) {
+                guard let parent = path.last,
+                      let match = tree.children(parent).first(where: { tree.name($0) == name }) else { break }
+                path.append(match)
+            }
+            selection = path
+        }
         if let scope = largestScope, tree.isRemoved(scope) {
             largestScope = selection.last(where: tree.isDirectory) ?? tree.root
         }

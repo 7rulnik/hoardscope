@@ -235,6 +235,47 @@ import Quartz
                 check(tables().first.map(names)?.first == "dirA", "columns show the updated tree")
             }
         }
+        // A volume without a Trash: Move to Trash asks first, then deletes for real.
+        if let tree = model.tree, let topNode = tree.node(atPath: rootPath + "/top.bin") {
+            model.trashItem = { _ in throw CocoaError(.featureUnsupported) }
+            model.moveToTrash([topNode])
+            check(model.pendingDelete?.names == ["top.bin"] && fm.fileExists(atPath: rootPath + "/top.bin"),
+                  "without a Trash, it asks before deleting (nothing deleted yet)")
+            if let request = model.pendingDelete { model.deleteImmediately(request) }
+            check(!fm.fileExists(atPath: rootPath + "/top.bin") && tree.isRemoved(topNode),
+                  "Delete Immediately removes it from disk and tree")
+            model.trashItem = { url in
+                var trashed: NSURL?
+                try FileManager.default.trashItem(at: url, resultingItemURL: &trashed)
+                return trashed as URL?
+            }
+        }
+
+        // Network shares: nothing to watch, so no live updates; a saved scan opens instantly and is
+        // then rescanned in the background.
+        let share = ScanTarget(name: "share", path: rootPath, systemImage: ScanTarget.networkImage, isNetwork: true)
+        model.scan(share)
+        await waitFor { model.phase == .ready }
+        let serverSide = rootPath + "/dirA/server-side.bin"
+        try? file("dirA/server-side.bin", 60_000)
+        try? await Task.sleep(for: .seconds(2.5))
+        check(model.tree?.node(atPath: serverSide) == nil, "network share: not watched (no live updates)")
+        await model.closeScan()
+        model.open(share)
+        await waitFor { model.phase == .ready }
+        check(model.loadedFromCache, "network share: saved scan opens instantly")
+        if let t = model.tree, let many = t.node(atPath: rootPath + "/many"), let f = t.children(many).first {
+            model.reveal(f)  // browsing while the background rescan runs
+        }
+        let browsing = model.selection.dropFirst().map { model.tree!.name($0) }
+        await waitFor { model.tree?.node(atPath: serverSide) != nil && !model.isRefreshing }
+        check(model.tree?.node(atPath: serverSide) != nil, "…and is rescanned in the background")
+        let after = model.selection.dropFirst().map { model.tree!.name($0) }
+        check(browsing.count == 2 && after == browsing && !model.selection.contains(where: model.tree!.isRemoved),
+              "the rescan keeps the selection where it was: \(after)")
+        check(model.contentsAsOf.map { Date().timeIntervalSince($0) < 30 } == true, "…which updates its \"as of\" time")
+        await model.closeScan()
+
         try? fm.removeItem(at: cacheURL)
 
         trashed.forEach { try? fm.removeItem(at: $0) }
