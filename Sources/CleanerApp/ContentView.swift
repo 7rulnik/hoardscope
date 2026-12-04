@@ -86,11 +86,13 @@ struct ContentView: View {
         if model.target?.isNetwork == true {
             // Can't be watched: say how current it is instead of claiming "up to date".
             let asOf = model.contentsAsOf.map { $0.formatted(date: .omitted, time: .shortened) } ?? "?"
-            status = model.isRefreshing ? "network share · rescanning…" : "network share · as of \(asOf)"
+            status = model.isRevalidating ? "network share · rescanning…" : "network share · as of \(asOf)"
         } else {
-            status = model.isCatchingUp || model.isRefreshing ? "updating…"
+            // Live updates are routine and take milliseconds: they don't change the text (it would
+            // flicker every couple of seconds on a busy disk). Only the one-time catch-up shows.
+            status = model.isCatchingUp ? "catching up on changes…"
                 : model.loadedFromCache ? "opened from saved scan · up to date"
-                : "scanned in \(Format.duration(tree.stats.duration))"
+                : "scanned in \(Format.duration(tree.stats.duration)) · up to date"
         }
         return "\(Format.bytes(tree.size(tree.root))) · \(tree.itemCount(tree.root).formatted()) files · \(status)"
     }

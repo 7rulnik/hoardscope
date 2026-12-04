@@ -254,6 +254,9 @@ final class ScanModel {
     /// When the tree's contents were last read from disk in full (network shares, which can't be watched).
     private(set) var contentsAsOf: Date?
     private var revalidationStarted: Date?
+    /// A network share's background rescan is running (long, worth showing — unlike the
+    /// millisecond refreshes live updates do all the time).
+    var isRevalidating: Bool { revalidationStarted != nil }
 
     /// Items the Trash refused (e.g. on a network share): waiting for "Delete Immediately" or Cancel.
     struct PendingDelete: Identifiable {
