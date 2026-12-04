@@ -131,6 +131,11 @@ if !s.unreadable.isEmpty {
     for id in s.unreadable.prefix(5) { print("    \(tree.path(id))") }
     if s.unreadable.count > 5 { print("    …") }
 }
+if let hidden = HiddenSpace.measure(root: tree.rootPath, scannedBytes: tree.size(tree.root)) {
+    print("  not visible to the scan: \(bytes(hidden.bytes)) of \(bytes(hidden.usedBytes)) used"
+        + (hidden.purgeableBytes.map { " · \(bytes($0)) purgeable" } ?? ""))
+    for part in hidden.parts { print("    \(pad(bytes(part.bytes), 10))  \(part.title)") }
+}
 if searchText != nil || regenerable {
     let query = searchText ?? ""
     let snapshot = tree.snapshot()

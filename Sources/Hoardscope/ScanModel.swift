@@ -224,13 +224,15 @@ final class ScanModel {
     private var progress: ScanProgress?
     private var scanTask: Task<Void, Never>?
 
-    /// The path selected through the columns: `[root, child, grandchild, …]`.
+    /// The path selected through the columns: `[root, child, grandchild, …]`. While several items
+    /// are selected (`multiSelection`), it ends at the folder that lists them.
     private(set) var selection: [NodeID] = [] {
-        didSet {
-            if selection != oldValue, QLPreviewPanel.sharedPreviewPanelExists(), QLPreviewPanel.shared().isVisible {
-                QLPreviewPanel.shared().reloadData()
-            }
-        }
+        didSet { if selection != oldValue { reloadQuickLook() } }
+    }
+    /// Two or more items selected at once (⌘- or ⇧-click in a column or in the search results);
+    /// empty otherwise. In the columns they are children of `selection.last`.
+    private(set) var multiSelection: [NodeID] = [] {
+        didSet { if multiSelection != oldValue { reloadQuickLook() } }
     }
     /// Folder whose largest files the inspector lists; follows column navigation.
     private(set) var largestScope: NodeID?
@@ -239,7 +241,11 @@ final class ScanModel {
     var highlightLargest = true
     /// Name search over the whole scan; results replace the columns while it has text.
     var searchText = "" {
-        didSet { if searchText != oldValue { scheduleSearch() } }
+        didSet {
+            guard searchText != oldValue else { return }
+            if searchText.isEmpty { fitSelectionToColumns() }
+            scheduleSearch()
+        }
     }
     private(set) var searchResult: SearchResult?
     private(set) var isSearching = false
@@ -282,13 +288,24 @@ final class ScanModel {
     }
     private(set) var hotFiles: Set<NodeID> = []
     private(set) var hotFolders: Set<NodeID> = []
+    /// For a scan of a whole drive: the used space the scan found no files for, and where it goes.
+    private(set) var hiddenSpace: HiddenSpace?
+    private var hiddenSpaceTask: Task<Void, Never>?
+    private var deferredHiddenSpace: Task<Void, Never>?
+    private var lastHiddenSpace = ContinuousClock.now - .seconds(60)
 
     private(set) var hasFullDiskAccess = Privacy.hasFullDiskAccess
     var errorMessage: String?
     /// Where the most recent Move to Trash put things (used by the self-test cleanup).
     private(set) var lastTrashed: [URL] = []
 
-    let undoManager = UndoManager()
+    /// Every action is its own undo group (`registerUndo`), not whatever happened in one run-loop
+    /// event: two Move to Trash in a row (scripted, or faster than an event) must undo one at a time.
+    let undoManager: UndoManager = {
+        let manager = UndoManager()
+        manager.groupsByEvent = false
+        return manager
+    }()
     /// Bumped when the undo stack changes, so menu items re-read `canUndo` / titles.
     private var undoRevision = 0
 
@@ -302,8 +319,8 @@ final class ScanModel {
     private var deferredTreeUpdate: Task<Void, Never>?
     private var refreshTask: Task<Void, Never>?
     private(set) var isRefreshing = false
-    /// Select this item once a refresh brings it (back) into the tree — e.g. after Undo.
-    private var pendingReveal: (parent: NodeID, name: String)?
+    /// Select these items once a refresh brings them (back) into the tree — e.g. after Undo.
+    private var pendingReveal: (parent: NodeID, names: [String])?
 
     enum Reclaimable: Equatable {
         case calculating
@@ -346,7 +363,10 @@ final class ScanModel {
     private var saveTask: Task<Void, Never>?
     private var loadToken: UUID?
 
-    var selectedNode: NodeID? { selection.count > 1 ? selection.last : nil }
+    /// The one selected item; nil when nothing or several things are selected.
+    var selectedNode: NodeID? { multiSelection.isEmpty && selection.count > 1 ? selection.last : nil }
+    /// What Move to Trash, Reveal in Finder, Copy Path and Quick Look act on.
+    var selectedNodes: [NodeID] { multiSelection.isEmpty ? (selectedNode.map { [$0] } ?? []) : multiSelection }
 
     // MARK: Scanning
 
@@ -456,10 +476,16 @@ final class ScanModel {
         undoManager.removeAllActions()
         undoChanged()
         selection = []
+        multiSelection = []
         largestScope = nil
         largestFiles = []
         hotFiles = []
         hotFolders = []
+        hiddenSpaceTask?.cancel()
+        hiddenSpaceTask = nil
+        deferredHiddenSpace?.cancel()
+        deferredHiddenSpace = nil
+        hiddenSpace = nil
         scannedEntries = 0
         scannedBytes = 0
         hasFullDiskAccess = Privacy.hasFullDiskAccess
@@ -481,6 +507,7 @@ final class ScanModel {
         revision += 1
         refreshDerived()
         phase = .ready
+        measureHiddenSpace(force: true)
         contentsAsOf = tree.stats.scannedAt
         if target?.isNetwork == true {
             // Nothing to listen to: show the saved scan right away and re-read it in the background.
@@ -582,8 +609,9 @@ final class ScanModel {
 
     /// Column navigation: also moves the largest-files scope to the deepest selected folder.
     func select(_ path: [NodeID]) {
-        guard let tree, path != selection else { return }
+        guard let tree, path != selection || !multiSelection.isEmpty else { return }
         selection = path
+        multiSelection = []
         let scope = path.last(where: tree.isDirectory) ?? tree.root
         if scope != largestScope {
             largestScope = scope
@@ -591,10 +619,48 @@ final class ScanModel {
         }
     }
 
+    /// Several items of one column: `items` are children of the last folder of `folderPath`.
+    func select(_ items: [NodeID], in folderPath: [NodeID]) {
+        guard items.count > 1 else { return select(folderPath + items) }
+        select(folderPath)
+        multiSelection = items
+    }
+
+    /// Several search results, from anywhere in the tree.
+    func select(searchResults items: [NodeID]) {
+        guard let tree, let first = items.first else { return }
+        guard items.count > 1 else { return reveal(first) }
+        selection = tree.ancestry(tree.parent(first) ?? tree.root)
+        multiSelection = items
+    }
+
     /// Jumps the columns to `id` (e.g. from the largest-files list) without changing the list's scope.
     func reveal(_ id: NodeID) {
         guard let tree else { return }
         selection = tree.ancestry(id)
+        multiSelection = []
+    }
+
+    /// Keeps a multi-selection consistent as items come and go: two or more stay a multi-selection;
+    /// a single one left becomes the plain selection (when it is in the column the path ends at).
+    private func setMultiSelection(_ items: [NodeID]) {
+        guard let tree else { return }
+        if items.count > 1 { multiSelection = items; return }
+        multiSelection = []
+        if let only = items.first, tree.parent(only) == selection.last { selection.append(only) }
+    }
+
+    /// Leaving search keeps a multi-selection only if the columns can show it (all in one folder).
+    private func fitSelectionToColumns() {
+        guard let tree, let first = multiSelection.first else { return }
+        let parent = tree.parent(first)
+        if multiSelection.contains(where: { tree.parent($0) != parent }) { reveal(first) }
+    }
+
+    private func reloadQuickLook() {
+        if QLPreviewPanel.sharedPreviewPanelExists(), QLPreviewPanel.shared().isVisible {
+            QLPreviewPanel.shared().reloadData()
+        }
     }
 
     // MARK: Actions
@@ -612,7 +678,10 @@ final class ScanModel {
         var records: [TrashRecord] = []
         lastTrashed = []
         var noTrash: [NodeID] = []
-        for id in ids where id != tree.root && !tree.isRemoved(id) {
+        // An item inside another one being trashed goes along with it.
+        let all = Set(ids)
+        let topLevel = ids.filter { id in !tree.ancestry(id).dropLast().contains(where: all.contains) }
+        for id in topLevel where id != tree.root && !tree.isRemoved(id) {
             let url = URL(fileURLWithPath: tree.path(id))
             do {
                 let trashed = try trashItem(url)
@@ -630,10 +699,7 @@ final class ScanModel {
         if !noTrash.isEmpty { pendingDelete = PendingDelete(nodes: noTrash, names: noTrash.map(tree.name)) }
         treeChanged()
         if !records.isEmpty {
-            undoManager.registerUndo(withTarget: self) { model in
-                MainActor.assumeIsolated { model.putBack(records) }
-            }
-            undoManager.setActionName(Self.trashActionName(records.count))
+            registerUndo(Self.trashActionName(records.count)) { $0.putBack(records) }
             undoChanged()
         }
         if !failures.isEmpty { errorMessage = failures.joined(separator: "\n") }
@@ -669,6 +735,13 @@ final class ScanModel {
 
     func cancelPendingDelete() { pendingDelete = nil }
 
+    private func registerUndo(_ name: String, _ action: @escaping @MainActor (ScanModel) -> Void) {
+        undoManager.beginUndoGrouping()
+        undoManager.registerUndo(withTarget: self) { model in MainActor.assumeIsolated { action(model) } }
+        undoManager.setActionName(name)
+        undoManager.endUndoGrouping()
+    }
+
     private static func trashActionName(_ count: Int) -> String {
         count == 1 ? "Move to Trash" : "Move \(count) Items to Trash"
     }
@@ -686,11 +759,9 @@ final class ScanModel {
             }
         }
         if !restored.isEmpty {
-            undoManager.registerUndo(withTarget: self) { model in
-                MainActor.assumeIsolated { model.trashAgain(restored) }
-            }
-            undoManager.setActionName(Self.trashActionName(restored.count))
-            if restored.count == 1 { pendingReveal = (restored[0].parent, restored[0].name) }
+            registerUndo(Self.trashActionName(restored.count)) { $0.trashAgain(restored) }
+            // Put back from one folder (the usual case): select everything that came back.
+            if Set(restored.map(\.parent)).count == 1 { pendingReveal = (restored[0].parent, restored.map(\.name)) }
             scheduleRefresh(restored.map(\.parent))
         }
         undoChanged()
@@ -712,10 +783,7 @@ final class ScanModel {
             }
         }
         if !again.isEmpty {
-            undoManager.registerUndo(withTarget: self) { model in
-                MainActor.assumeIsolated { model.putBack(again) }
-            }
-            undoManager.setActionName(Self.trashActionName(again.count))
+            registerUndo(Self.trashActionName(again.count)) { $0.putBack(again) }
         }
         scheduleRefresh(records.map(\.parent))
         undoChanged()
@@ -807,10 +875,25 @@ final class ScanModel {
         if let scope = largestScope, tree.isRemoved(scope) {
             largestScope = selection.last(where: tree.isDirectory) ?? tree.root
         }
-        if let (parent, name) = pendingReveal, !tree.isRemoved(parent),
-           let restored = tree.children(parent).first(where: { tree.name($0) == name }) {
-            pendingReveal = nil
-            selection = tree.ancestry(restored)
+        if !multiSelection.isEmpty {
+            // Trashed items drop out; items in re-read folders are followed by name, like the path.
+            let folder = selection.last
+            let kept = multiSelection.compactMap { id -> NodeID? in
+                guard tree.isRemoved(id) else { return id }
+                let name = tree.name(id)
+                return folder.flatMap { f in tree.children(f).first { tree.name($0) == name } }
+            }
+            setMultiSelection(kept)
+        }
+        if let (parent, names) = pendingReveal, !tree.isRemoved(parent) {
+            let wanted = Set(names)
+            let restored = tree.children(parent).filter { wanted.contains(tree.name($0)) }
+            if !restored.isEmpty {
+                pendingReveal = nil
+                selection = tree.ancestry(parent)
+                multiSelection = []
+                setMultiSelection(restored)
+            }
         }
         reclaimable = reclaimable.filter { id, state in
             guard !tree.isRemoved(id) else { return false }
@@ -819,6 +902,7 @@ final class ScanModel {
         }
         revision += 1
         refreshDerived()
+        measureHiddenSpace()
         isDirty = true
         saveSoon()
         if !searchText.isEmpty { scheduleSearch() }  // keep results current (deleted items drop out)
@@ -922,6 +1006,38 @@ final class ScanModel {
         reveal(id)
     }
 
+    // MARK: Space the scan can't see
+
+    /// Re-measures `hiddenSpace` off the main thread. Only drive scans have one; while files keep
+    /// changing it is re-measured at most every 30 s (it runs `diskutil`).
+    private func measureHiddenSpace(force: Bool = false) {
+        guard let tree, phase == .ready else { return }
+        let due = lastHiddenSpace + .seconds(30)
+        if !force, ContinuousClock.now < due || hiddenSpaceTask != nil {
+            // Measure once more after the changes, so the last state is the one shown.
+            if deferredHiddenSpace == nil {
+                deferredHiddenSpace = Task {
+                    try? await Task.sleep(until: max(due, .now + .seconds(1)), clock: .continuous)
+                    guard !Task.isCancelled else { return }
+                    deferredHiddenSpace = nil
+                    measureHiddenSpace()
+                }
+            }
+            return
+        }
+        lastHiddenSpace = .now
+        let root = tree.rootPath, scanned = tree.size(tree.root)
+        hiddenSpaceTask = Task {
+            let measured = await Task.detached(priority: .utility) {
+                HiddenSpace.measure(root: root, scannedBytes: scanned)
+            }.value
+            guard !Task.isCancelled else { return }  // reset: a newer task may be running already
+            hiddenSpaceTask = nil
+            guard self.tree === tree else { return }
+            hiddenSpace = measured
+        }
+    }
+
     // MARK: Space freed by deleting
 
     /// Works out, off the main thread, how much deleting `id` would really free (clone and
@@ -944,10 +1060,10 @@ final class ScanModel {
 
     // MARK: Quick Look
 
-    /// What Quick Look shows: the selected item.
-    var quickLookURL: URL? {
-        guard let tree, let id = selectedNode else { return nil }
-        return URL(fileURLWithPath: tree.path(id))
+    /// What Quick Look shows: the selected items.
+    var quickLookURLs: [URL] {
+        guard let tree else { return [] }
+        return selectedNodes.map { URL(fileURLWithPath: tree.path($0)) }
     }
 
     func toggleQuickLook() {
@@ -957,12 +1073,14 @@ final class ScanModel {
     }
 
     func moveSelectionToTrash() {
-        if let id = selectedNode { moveToTrash([id]) }
+        moveToTrash(selectedNodes)
     }
 
-    func revealInFinder(_ id: NodeID) {
-        guard let tree else { return }
-        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: tree.path(id))])
+    func revealInFinder(_ id: NodeID) { revealInFinder([id]) }
+
+    func revealInFinder(_ ids: [NodeID]) {
+        guard let tree, !ids.isEmpty else { return }
+        NSWorkspace.shared.activateFileViewerSelecting(ids.map { URL(fileURLWithPath: tree.path($0)) })
     }
 
     func open(_ id: NodeID) {
@@ -970,9 +1088,13 @@ final class ScanModel {
         NSWorkspace.shared.open(URL(fileURLWithPath: tree.path(id)))
     }
 
-    func copyPath(_ id: NodeID) {
+    func copyPath(_ id: NodeID) { copyPaths([id]) }
+
+    /// One path per line.
+    func copyPaths(_ ids: [NodeID]) {
+        guard !ids.isEmpty else { return }
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(displayPath(id), forType: .string)
+        NSPasteboard.general.setString(ids.map(displayPath).joined(separator: "\n"), forType: .string)
     }
 
     // MARK: Display

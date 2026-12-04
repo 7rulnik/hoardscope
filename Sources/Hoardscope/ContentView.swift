@@ -69,8 +69,10 @@ struct ContentView: View {
                 }
                 if !model.isFiltering {
                     ColumnBrowser(model: model, revision: model.revision, selection: model.selection,
+                                  multiSelection: model.multiSelection,
                                   highlight: model.highlightLargest, sortOrder: model.sortOrder,
-                                  filterRevision: model.regenerableRevision)
+                                  filterRevision: model.regenerableRevision,
+                                  showsHiddenSpace: model.hiddenSpace != nil && !model.showRegenerable)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     SearchResultsView(model: model)
@@ -143,8 +145,8 @@ struct ContentView: View {
             Toggle(isOn: $model.highlightLargest) { Label("Highlight Largest", systemImage: "flame") }
                 .help("Tint the \(ScanModel.hotFileCount) largest files and flag the folders that contain them")
             Button { model.moveSelectionToTrash() } label: { Label("Move to Trash", systemImage: "trash") }
-                .help("Move the selected item to the Trash (⌘⌫)")
-                .disabled(model.selectedNode == nil)
+                .help("Move the selected items to the Trash (⌘⌫)")
+                .disabled(model.selectedNodes.isEmpty)
             Button { showLargest.toggle() } label: { Label("Largest Files", systemImage: "sidebar.right") }
                 .help("Show or hide the largest files")
                 .disabled(model.phase != .ready)
@@ -347,12 +349,15 @@ struct FullDiskAccessNotice: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text(unreadable.map { "\($0.formatted()) folders couldn’t be read" } ?? "Full Disk Access is off")
                     .font(.headline)
+                // No fixedSize here: sized for a narrow width, the wrapped text grew thousands of
+                // points tall and became the window content's minimum height, pushing the rest
+                // (status bar included) out of the window.
                 Text("macOS hides parts of Library (Mail, Messages, Safari, other apps’ data) unless Hoardscope has Full Disk Access, so totals can be incomplete. Grant it in Privacy & Security, then rescan.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                    .lineLimit(3)
             }
-            Spacer()
+            .frame(maxWidth: .infinity, alignment: .leading)
             Button("Open Privacy Settings…") { Privacy.openFullDiskAccessSettings() }
         }
         .padding(12)
@@ -387,6 +392,118 @@ struct ScanningView: View {
     }
 }
 
+// MARK: - Space the scan can't see
+
+/// The last row of the root column on a drive scan: used space the scan found no files for
+/// (the other volumes sharing the disk, snapshots, unreadable folders). Click for the breakdown.
+struct HiddenSpaceRow: View {
+    let model: ScanModel
+    @State private var showDetails = false
+    /// The row and the divider above it; the column gives the footer exactly this height.
+    static let height: CGFloat = 29
+
+    var body: some View {
+        if let space = model.hiddenSpace, !model.showRegenerable {
+            VStack(spacing: 0) {
+                Divider()
+                Button { showDetails.toggle() } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "eye.slash").frame(width: 16)
+                        Text("Not visible to the scan").lineLimit(1)
+                        Spacer(minLength: 4)
+                        Text(Format.bytes(space.bytes)).font(.system(size: 12).monospacedDigit())
+                        Image(systemName: "info.circle").font(.system(size: 11)).foregroundStyle(.tertiary)
+                    }
+                    .font(.system(size: 13))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 8)
+                    .frame(height: Self.height - 1)
+                    .background(alignment: .leading) {
+                        // The share of the used space, like the size bars of the rows above.
+                        GeometryReader { proxy in
+                            RoundedRectangle(cornerRadius: 3)
+                                .fill(Color.primary.opacity(0.06))
+                                .frame(width: max(0, (proxy.size.width - 4) * CGFloat(space.bytes) / CGFloat(max(1, space.usedBytes))))
+                                .padding(2)
+                        }
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Used space the scan found no files for. Click for details.")
+                .popover(isPresented: $showDetails, arrowEdge: .trailing) {
+                    HiddenSpaceDetails(space: space, driveName: model.target?.name ?? "This drive",
+                                       unreadable: model.hasFullDiskAccess ? 0 : model.tree?.stats.unreadable.count ?? 0)
+                }
+            }
+        }
+    }
+}
+
+private struct HiddenSpaceDetails: View {
+    let space: HiddenSpace
+    let driveName: String
+    let unreadable: Int
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text("Not visible to the scan").font(.headline)
+                    Spacer()
+                    Text(Format.bytes(space.bytes)).font(.headline.monospacedDigit())
+                }
+                Text("\(driveName) has \(Format.bytes(space.usedBytes)) used; the scan found \(Format.bytes(space.scannedBytes)) in its files.")
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Divider()
+            ForEach(space.parts) { part in
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Image(systemName: symbol(part.kind)).foregroundStyle(.secondary).frame(width: 16)
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(alignment: .firstTextBaseline) {
+                            Text(part.title)
+                            Spacer(minLength: 12)
+                            Text(Format.bytes(part.bytes)).monospacedDigit()
+                        }
+                        Text(part.detail)
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+            if let purgeable = space.purgeableBytes, purgeable >= HiddenSpace.threshold || unreadable > 0 {
+                Divider()
+            }
+            if let purgeable = space.purgeableBytes, purgeable >= HiddenSpace.threshold {
+                Text("\(Format.bytes(purgeable)) of the used space is purgeable: macOS frees it by itself when space runs low (snapshots, caches, downloaded iCloud files). Some of it is in scanned files.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if unreadable > 0 {
+                Label("The scan couldn’t read \(unreadable.formatted()) folders. With Full Disk Access and a rescan, they move out of this total.",
+                      systemImage: "lock")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(16)
+        .frame(width: 400)
+    }
+
+    private func symbol(_ kind: HiddenSpace.Part.Kind) -> String {
+        switch kind {
+        case .volume: "internaldrive"
+        case .remainder: "questionmark.folder"
+        case .server: "server.rack"
+        }
+    }
+}
+
 // MARK: - Status bar
 
 struct StatusBar: View {
@@ -394,7 +511,16 @@ struct StatusBar: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            if let tree = model.tree {
+            if let tree = model.tree, model.multiSelection.count > 1 {
+                let _ = model.revision
+                Image(systemName: "square.stack.3d.up").foregroundStyle(.secondary)
+                Text("\(model.multiSelection.count.formatted()) items selected")
+                Spacer(minLength: 16)
+                Text(multiDetails(tree, model.multiSelection))
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            } else if let tree = model.tree {
                 let _ = model.revision
                 let id = model.selectedNode ?? tree.root
                 Image(nsImage: Icons.icon(for: tree.name(id), kind: tree.kind(id)))
@@ -430,6 +556,15 @@ struct StatusBar: View {
         if tree.logicalSize(id) != tree.size(id) { parts.append("\(Format.bytes(tree.logicalSize(id))) logical") }
         if tree.isDirectory(id) { parts.append("\(tree.itemCount(id).formatted()) files") }
         return parts.joined(separator: " · ")
+    }
+
+    /// Totals for several items. Search results never nest (nested matches are folded), and items
+    /// picked in a column are siblings, so plain sums don't count anything twice.
+    private func multiDetails(_ tree: FileTree, _ ids: [NodeID]) -> String {
+        let live = ids.filter { !tree.isRemoved($0) }
+        let bytes = live.reduce(UInt64(0)) { $0 + tree.size($1) }
+        let files = live.reduce(0) { $0 + (tree.isDirectory($1) ? tree.itemCount($1) : 1) }
+        return "\(Format.bytes(bytes)) on disk · \(files.formatted()) files"
     }
 }
 
@@ -499,7 +634,7 @@ struct SearchResultsView: View {
             Divider()
             // AppKit underneath, like the columns: SwiftUI's Table trips an NSTableView
             // reentrancy warning when it fills hundreds of rows.
-            SearchResultsTable(model: model, rows: rows, selected: model.selectedNode)
+            SearchResultsTable(model: model, rows: rows, selected: model.selectedNodes)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             .overlay {
                 if let r = model.searchResult, r.totalMatches == 0 {
@@ -525,7 +660,7 @@ struct SearchResultsView: View {
     private var rows: [Row] {
         guard let tree = model.tree, let result = model.searchResult else { return [] }
         let rootPath = tree.path(tree.root)
-        var rows = result.matches.filter { !tree.isRemoved($0) }.map { id -> Row in
+        var rows = result.matches.filter(tree.contains).map { id -> Row in
             let mark = Icons.mark(tree, id)
             let parentPath = tree.parent(id).map(tree.path) ?? ""
             let location = parentPath == rootPath ? "" : String(parentPath.dropFirst(rootPath.count + 1))
@@ -639,7 +774,9 @@ private struct LargestFileRow: View {
     let id: NodeID
 
     var body: some View {
-        if let tree = model.tree {
+        // The list can re-render a row from the previous scan while switching to a new one; its ID
+        // means nothing in the new tree (reading it crashed with an index out of range).
+        if let tree = model.tree, tree.contains(id) {
             HStack(spacing: 8) {
                 Image(nsImage: Icons.icon(for: tree.name(id), kind: tree.kind(id)))
                 VStack(alignment: .leading, spacing: 1) {

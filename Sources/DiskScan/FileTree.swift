@@ -209,6 +209,12 @@ public final class FileTree: @unchecked Sendable {
 
     public func isRemoved(_ id: NodeID) -> Bool { nodes[id.index].flags.contains(.removed) }
 
+    /// Whether `id` is a live node of this tree. Views that may still hold an ID from a tree that
+    /// was just replaced (a list mid-update) check this before reading anything.
+    public func contains(_ id: NodeID) -> Bool {
+        id.rawValue >= 0 && id.index < nodes.count && !nodes[id.index].flags.contains(.removed)
+    }
+
     /// Drops a node (e.g. after it was moved to the Trash) without touching the disk: subtracts its
     /// sizes from every ancestor, detaches it from its parent, and keeps sibling order and
     /// largest-file links correct. Cost is O(subtree + depth × siblings).

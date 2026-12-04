@@ -34,9 +34,11 @@ struct HoardscopeApp: App {
             }
             CommandGroup(after: .pasteboard) {
                 Divider()
-                Button("Move to Trash") { model.moveSelectionToTrash() }
-                    .keyboardShortcut(.delete, modifiers: .command)
-                    .disabled(model.selectedNode == nil)
+                Button(model.selectedNodes.count > 1 ? "Move \(model.selectedNodes.count) Items to Trash" : "Move to Trash") {
+                    model.moveSelectionToTrash()
+                }
+                .keyboardShortcut(.delete, modifiers: .command)
+                .disabled(model.selectedNodes.isEmpty)
             }
             CommandGroup(before: .toolbar) {
                 Picker("Sort By", selection: Bindable(model).sortOrder) {
@@ -48,16 +50,16 @@ struct HoardscopeApp: App {
             CommandMenu("Go") {
                 Button("Quick Look") { model.toggleQuickLook() }
                     .keyboardShortcut("y")
-                    .disabled(model.selectedNode == nil)
+                    .disabled(model.selectedNodes.isEmpty)
                 Button("Open") { model.selectedNode.map(model.open) }
                     .keyboardShortcut(.downArrow, modifiers: .command)
                     .disabled(model.selectedNode == nil)
-                Button("Reveal in Finder") { model.selectedNode.map(model.revealInFinder) }
+                Button("Reveal in Finder") { model.revealInFinder(model.selectedNodes) }
                     .keyboardShortcut("r", modifiers: [.command, .shift])
-                    .disabled(model.selectedNode == nil)
-                Button("Copy Path") { model.selectedNode.map(model.copyPath) }
+                    .disabled(model.selectedNodes.isEmpty)
+                Button(model.selectedNodes.count > 1 ? "Copy Paths" : "Copy Path") { model.copyPaths(model.selectedNodes) }
                     .keyboardShortcut("c", modifiers: [.command, .option])
-                    .disabled(model.selectedNode == nil)
+                    .disabled(model.selectedNodes.isEmpty)
             }
         }
     }
@@ -107,10 +109,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, @preconcurrency QLPrev
         }
     }
 
-    func numberOfPreviewItems(in panel: QLPreviewPanel!) -> Int { model.quickLookURL == nil ? 0 : 1 }
+    func numberOfPreviewItems(in panel: QLPreviewPanel!) -> Int { model.quickLookURLs.count }
 
     func previewPanel(_ panel: QLPreviewPanel!, previewItemAt index: Int) -> (any QLPreviewItem)! {
-        model.quickLookURL as NSURL?
+        let urls = model.quickLookURLs
+        return index < urls.count ? urls[index] as NSURL : nil
     }
 
     /// Arrow keys pressed while the panel is in front move the selection in the columns, like Finder.
@@ -132,6 +135,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, @preconcurrency QLPrev
 ///   --window-size WxH     resize the window first (for checking layouts)
 ///   --appearance dark|light   force an appearance (for checking both)
 ///   --self-test           drive the real UI on a temporary folder (navigation, Move to Trash), then quit
+///   --scratch-store       keep saved scans and recent folders in a temporary folder (for test runs)
 enum LaunchOptions {
     @MainActor static func apply(to model: ScanModel) async {
         let args = CommandLine.arguments
@@ -142,6 +146,10 @@ enum LaunchOptions {
         case "dark": NSApp.appearance = NSAppearance(named: .darkAqua)
         case "light": NSApp.appearance = NSAppearance(named: .aqua)
         default: break
+        }
+        if args.contains("--scratch-store") {
+            ScanStore.directoryOverride = FileManager.default.temporaryDirectory
+                .appendingPathComponent("hoardscope-scratch-\(ProcessInfo.processInfo.processIdentifier)")
         }
         if args.contains("--self-test") {
             let ok = await SelfTest.run(model: model)

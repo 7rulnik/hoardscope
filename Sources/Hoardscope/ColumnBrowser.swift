@@ -10,18 +10,21 @@ struct ColumnBrowser: NSViewControllerRepresentable {
     // Passed explicitly so SwiftUI calls `update` whenever one of them changes.
     let revision: Int
     let selection: [NodeID]
+    let multiSelection: [NodeID]
     let highlight: Bool
     let sortOrder: SortOrder
     /// Changes when the regenerable view is switched on, off, or recomputed.
     let filterRevision: Int
+    /// The root column's "not visible to the scan" row is shown.
+    let showsHiddenSpace: Bool
 
     func makeNSViewController(context: Context) -> ColumnBrowserController {
         ColumnBrowserController(model: model)
     }
 
     func updateNSViewController(_ controller: ColumnBrowserController, context: Context) {
-        controller.sync(revision: revision, selection: selection, highlight: highlight, sortOrder: sortOrder,
-                        filterRevision: filterRevision)
+        controller.sync(revision: revision, selection: selection, multiSelection: multiSelection, highlight: highlight,
+                        sortOrder: sortOrder, filterRevision: filterRevision)
     }
 
     /// Fill whatever space SwiftUI offers; the Auto Layout fitting size of a scroll view is ~0.
@@ -84,9 +87,10 @@ final class ColumnBrowserController: NSViewController {
         }
     }
 
-    /// Brings the columns in line with the model: column *i* lists the *i*-th folder of the selection path.
-    func sync(revision newRevision: Int, selection: [NodeID], highlight newHighlight: Bool, sortOrder newOrder: SortOrder,
-              filterRevision newFilter: Int) {
+    /// Brings the columns in line with the model: column *i* lists the *i*-th folder of the selection
+    /// path; a multi-selection is shown in the last column.
+    func sync(revision newRevision: Int, selection: [NodeID], multiSelection: [NodeID], highlight newHighlight: Bool,
+              sortOrder newOrder: SortOrder, filterRevision newFilter: Int) {
         guard let tree = model.tree else {
             columns.forEach { $0.container.removeFromSuperview() }
             columns = []
@@ -112,9 +116,11 @@ final class ColumnBrowserController: NSViewController {
             } else if treeOrHighlightChanged {
                 columns[i].update(in: tree)
             }
-            columns[i].setSelected(i + 1 < selection.count ? selection[i + 1] : nil)
+            columns[i].setSelected(i + 1 < selection.count ? [selection[i + 1]]
+                                   : i == folders.count - 1 ? multiSelection : [])
         }
         while columns.count > folders.count { columns.removeLast().container.removeFromSuperview() }
+        columns.first?.setFooterShown(model.hiddenSpace != nil && !model.showRegenerable)
 
         if columns.count != hadColumns {
             layoutColumns()
@@ -124,19 +130,15 @@ final class ColumnBrowserController: NSViewController {
 
     // MARK: Events from columns
 
-    func column(_ column: BrowserColumn, selectedRow row: Int) {
+    func column(_ column: BrowserColumn, selectedRows rows: IndexSet) {
         let base = Array(model.selection.prefix(column.index + 1))
-        if row >= 0, let child = column.child(at: row) {
-            model.select(base + [child])
-        } else {
-            model.select(base)
-        }
+        model.select(rows.compactMap(column.child(at:)), in: base)
     }
 
     /// → / double-click: step into the selected folder.
     func moveRight(from column: BrowserColumn) {
-        sync(revision: model.revision, selection: model.selection, highlight: model.highlightLargest,
-             sortOrder: model.sortOrder, filterRevision: model.regenerableRevision)
+        sync(revision: model.revision, selection: model.selection, multiSelection: model.multiSelection,
+             highlight: model.highlightLargest, sortOrder: model.sortOrder, filterRevision: model.regenerableRevision)
         let next = column.index + 1
         guard next < columns.count, columns[next].rowCount > 0 else { return }
         view.window?.makeFirstResponder(columns[next].tableView)
@@ -164,14 +166,21 @@ final class BrowserColumn: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     private var tree: FileTree?
     /// The rows, in display order: the tree's size order, or sorted by name.
     private var rowIDs: [NodeID] = []
-    /// The row selected in this column, to tell a new selection from a refresh of the same one.
-    private var selectedID: NodeID?
+    /// The rows selected in this column, to tell a new selection from a refresh of the same one.
+    private var selectedIDs: [NodeID] = []
     /// Pruned to regenerable space (the regenerable view is on and this folder isn't inside a
     /// regenerable folder, where everything counts and is shown).
     private var pruned: RegenerableIndex?
     private var folderSize: UInt64 = 0
     private var isSyncing = false
     private unowned let controller: ColumnBrowserController
+    private var footerHeight: NSLayoutConstraint!
+
+    /// Shows or hides the root column's "not visible to the scan" row.
+    func setFooterShown(_ shown: Bool) {
+        let height = shown ? HiddenSpaceRow.height : 0
+        if footerHeight.constant != height { footerHeight.constant = height }
+    }
 
     var rowCount: Int { rowIDs.count }
     func child(at row: Int) -> NodeID? { row >= 0 && row < rowIDs.count ? rowIDs[row] : nil }
@@ -190,6 +199,7 @@ final class BrowserColumn: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         tableView.intercellSpacing = NSSize(width: 0, height: 0)
         tableView.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
         tableView.backgroundColor = .clear
+        tableView.allowsMultipleSelection = true  // ⌘- and ⇧-click, ⇧-arrows: several items to trash at once
         tableView.dataSource = self
         tableView.delegate = self
         tableView.target = self
@@ -212,13 +222,32 @@ final class BrowserColumn: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         divider.boxType = .separator
         divider.translatesAutoresizingMaskIntoConstraints = false
 
+        // The root column ends with the space the scan can't see (drive scans only; zero height
+        // otherwise). The column sets its height: a hosting view that sizes itself inside this
+        // layout sends AppKit into an endless constraint-update loop.
+        let footer: NSView
+        if index == 0 {
+            let hosting = NSHostingView(rootView: HiddenSpaceRow(model: controller.model))
+            hosting.sizingOptions = []
+            footer = hosting
+        } else {
+            footer = NSView()
+        }
+        footer.translatesAutoresizingMaskIntoConstraints = false
+        footerHeight = footer.heightAnchor.constraint(equalToConstant: 0)
+        footerHeight.isActive = true
+
         container.addSubview(scroll)
+        container.addSubview(footer)
         container.addSubview(divider)
         NSLayoutConstraint.activate([
             scroll.leadingAnchor.constraint(equalTo: container.leadingAnchor),
             scroll.topAnchor.constraint(equalTo: container.topAnchor),
-            scroll.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+            scroll.bottomAnchor.constraint(equalTo: footer.topAnchor),
             scroll.trailingAnchor.constraint(equalTo: divider.leadingAnchor),
+            footer.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            footer.trailingAnchor.constraint(equalTo: divider.leadingAnchor),
+            footer.bottomAnchor.constraint(equalTo: container.bottomAnchor),
             divider.topAnchor.constraint(equalTo: container.topAnchor),
             divider.bottomAnchor.constraint(equalTo: container.bottomAnchor),
             divider.trailingAnchor.constraint(equalTo: container.trailingAnchor),
@@ -238,7 +267,7 @@ final class BrowserColumn: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         isSyncing = false
         if otherFolder {
             // A column reused for another folder starts at the top, not at the old one's offset.
-            selectedID = nil
+            selectedIDs = []
             tableView.scroll(.zero)
         }
     }
@@ -311,19 +340,22 @@ final class BrowserColumn: NSObject, NSTableViewDataSource, NSTableViewDelegate,
                        hotFolder: highlight && controller.model.hotFolders.contains(id))
     }
 
-    func setSelected(_ id: NodeID?) {
+    func setSelected(_ ids: [NodeID]) {
         isSyncing = true
         defer { isSyncing = false }
-        let isNewSelection = id != selectedID
-        selectedID = id
-        guard let id, let row = rowIDs.firstIndex(of: id) else {
+        let isNewSelection = ids != selectedIDs
+        selectedIDs = ids
+        let wanted = Set(ids)
+        let rows = IndexSet(rowIDs.indices.filter { wanted.contains(rowIDs[$0]) })
+        guard !rows.isEmpty else {
             tableView.deselectAll(nil)
             return
         }
-        if tableView.selectedRow != row { tableView.selectRowIndexes([row], byExtendingSelection: false) }
-        // Bring a new selection into view, but don't fight the user's scrolling when a refresh
-        // (every couple of seconds on a busy disk) re-applies the same selection.
-        if isNewSelection { tableView.scrollRowToVisible(row) }
+        if tableView.selectedRowIndexes != rows { tableView.selectRowIndexes(rows, byExtendingSelection: false) }
+        // Bring a new single selection into view, but don't fight the user's scrolling when a refresh
+        // (every couple of seconds on a busy disk) re-applies the same selection. Several items were
+        // just clicked, so they are already in view.
+        if isNewSelection, rows.count == 1, let row = rows.first { tableView.scrollRowToVisible(row) }
     }
 
     // MARK: Table
@@ -345,7 +377,7 @@ final class BrowserColumn: NSObject, NSTableViewDataSource, NSTableViewDelegate,
 
     func tableViewSelectionDidChange(_ notification: Notification) {
         guard !isSyncing else { return }
-        controller.column(self, selectedRow: tableView.selectedRow)
+        controller.column(self, selectedRows: tableView.selectedRowIndexes)
     }
 
     @objc private func doubleClicked() {
@@ -359,6 +391,16 @@ final class BrowserColumn: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         menu.removeAllItems()
         guard let id = child(at: tableView.clickedRow) else { return }
         let model = controller.model
+        // Right-clicking one of several selected rows acts on all of them, like Finder.
+        let selected = tableView.selectedRowIndexes
+        if selected.count > 1, selected.contains(tableView.clickedRow) {
+            let ids = selected.compactMap(child(at:))
+            menu.addItem(ClosureMenuItem("Reveal \(ids.count) Items in Finder") { model.revealInFinder(ids) })
+            menu.addItem(ClosureMenuItem("Copy Paths") { model.copyPaths(ids) })
+            menu.addItem(.separator())
+            menu.addItem(ClosureMenuItem("Move \(ids.count) Items to Trash") { model.moveToTrash(ids) })
+            return
+        }
         menu.addItem(ClosureMenuItem("Reveal in Finder") { model.revealInFinder(id) })
         menu.addItem(ClosureMenuItem("Open") { model.open(id) })
         menu.addItem(ClosureMenuItem("Copy Path") { model.copyPath(id) })

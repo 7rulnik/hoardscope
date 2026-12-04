@@ -181,6 +181,50 @@ import Quartz
         check(model.selection == [tree.root] && tables().count == 1, "selection falls back to the root")
         check(!model.largestFiles.contains { tree.name($0) == "mid.bin" }, "largest-files list drops trashed files")
 
+        // Several items at once: selected together in a column, trashed together, put back together.
+        if let manyRow = names(tables()[0]).firstIndex(of: "many") {
+            tables()[0].selectRowIndexes([manyRow], byExtendingSelection: false)
+            await settle()
+            let column = tables()[1]
+            let picked = (0 ..< 3).compactMap { (column.view(atColumn: 0, row: $0, makeIfNecessary: true) as? NSTableCellView)?.textField?.stringValue }
+            column.selectRowIndexes([0, 1, 2], byExtendingSelection: false)
+            await settle()
+            check(model.multiSelection.count == 3 && model.selectedNode == nil && tables().count == 2,
+                  "three rows selected in one column: a multi-selection, no column opened for it")
+            check(model.selectedNodes.map(tree.name) == picked, "…the items picked: \(model.selectedNodes.map(tree.name))")
+            model.moveSelectionToTrash()
+            trashed += model.lastTrashed
+            await settle()
+            let gone = picked.filter { !fm.fileExists(atPath: root.appendingPathComponent("many/\($0)").path) }
+            check(gone.count == 3 && model.lastTrashed.count == 3, "Move to Trash trashes all three")
+            check(model.undoTitle == "Undo Move 3 Items to Trash" && tables()[1].numberOfRows == 77,
+                  "…as one undoable step (\(model.undoTitle)), column updated")
+            check(model.multiSelection.isEmpty && model.selection.count == 2, "selection falls back to their folder")
+            model.undo()
+            await waitFor { tables().count > 1 && tables()[1].numberOfRows == 80 }
+            check(picked.allSatisfy { fm.fileExists(atPath: root.appendingPathComponent("many/\($0)").path) },
+                  "Undo puts all three back")
+            check(Set(model.multiSelection.map(tree.name)) == Set(picked) && tables()[1].selectedRowIndexes.count == 3,
+                  "…and selects them again: \(model.multiSelection.map(tree.name))")
+            model.select(Array(model.selection.prefix(1)))
+            await settle()
+        } else {
+            check(false, "many in the root column")
+        }
+
+        // Several search results; leaving search shows them in the columns when they share a folder.
+        model.searchText = "f7"
+        await waitFor { model.searchResult?.query == "f7" && !model.isSearching }
+        let matches = model.searchResult?.matches ?? []
+        model.select(searchResults: matches)
+        check(matches.count == 11 && model.selectedNodes.count == 11, "selecting 11 search results selects 11 items")
+        model.searchText = ""
+        await settle()
+        check(model.multiSelection.count == 11 && tables().count == 2 && tables()[1].selectedRowIndexes.count == 11,
+              "…which stay selected in the columns after search")
+        model.select([tree.root])
+        await settle()
+
         // Sideways scrolling over a column must move the column strip, not get swallowed by the
         // column's own (vertical) scroll view.
         if let leaf = tree.largestFiles(limit: 100).first(where: { tree.name($0) == "leaf.bin" }) {

@@ -27,7 +27,13 @@ goes, and anything you remove goes to the Trash, with Undo.
 - **Search.** Finds names across millions of entries as you type.
 - **What would deleting free?** Shows the space actually freed: APFS clones and hard links shared with
   files outside the selection are not counted.
-- **Move to Trash with Undo**, Quick Look (⌘Y), Reveal in Finder, Copy Path.
+- **Move to Trash with Undo**, Quick Look (⌘Y), Reveal in Finder, Copy Path. They work on several
+  items at once: ⌘- or ⇧-click in a column or in the search results (⌘A selects every result), and
+  Undo puts them all back.
+- **Space the scan can't see.** When a whole drive is scanned, the first column ends with the used
+  space that has no files behind it. A click breaks it down: the other volumes sharing the disk
+  (the macOS system volume, Preboot, Recovery, swap), local snapshots, unreadable folders, and how
+  much of the used space macOS can purge on its own.
 - **Network shares** (SMB and others) are supported. They aren't watched for changes, so a saved scan
   opens instantly and is rescanned in the background.
 - Light and dark mode. No network access, no telemetry.

@@ -1,5 +1,6 @@
 import AppKit
 import DiskScan
+import SwiftUI
 import UniformTypeIdentifiers
 
 enum Format {
@@ -141,6 +142,23 @@ enum Format {
           let view = window.contentView?.superview ?? window.contentView,
           let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return false }
     view.cacheDisplay(in: view.bounds, to: rep)
+    // The root column's footer is SwiftUI hosted inside the AppKit columns, which cacheDisplay
+    // skips; draw it on top, rendered on its own.
+    if let context = NSGraphicsContext(bitmapImageRep: rep) {
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = context
+        func walk(_ v: NSView) {
+            if v is NSHostingView<HiddenSpaceRow>, !v.isHiddenOrHasHiddenAncestor, v.bounds.height > 0,
+               let sub = v.bitmapImageRepForCachingDisplay(in: v.bounds) {
+                v.cacheDisplay(in: v.bounds, to: sub)
+                sub.draw(in: v.convert(v.bounds, to: view), from: .zero, operation: .sourceOver, fraction: 1,
+                         respectFlipped: true, hints: nil)
+            }
+            v.subviews.forEach(walk)
+        }
+        walk(view)
+        NSGraphicsContext.restoreGraphicsState()
+    }
     guard let data = rep.representation(using: .png, properties: [:]) else { return false }
     return FileManager.default.createFile(atPath: path, contents: data)
 }

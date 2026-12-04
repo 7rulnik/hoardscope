@@ -3,12 +3,13 @@ import DiskScan
 import SwiftUI
 
 /// The search results list: one AppKit table, two-line rows (name over location, size at the right).
-/// Selecting a row selects that item in the model, so the status bar, Move to Trash (⌘⌫) and
-/// Quick Look (Space) act on it; Return or double-click shows it in the columns.
+/// Selecting rows selects those items in the model, so the status bar, Move to Trash (⌘⌫) and
+/// Quick Look (Space) act on them (⌘A selects every result); Return or double-click shows one in
+/// the columns.
 struct SearchResultsTable: NSViewControllerRepresentable {
     let model: ScanModel
     let rows: [SearchResultsView.Row]
-    let selected: NodeID?
+    let selected: [NodeID]
 
     func makeNSViewController(context: Context) -> SearchResultsController {
         SearchResultsController(model: model)
@@ -47,6 +48,7 @@ final class SearchResultsController: NSViewController, NSTableViewDataSource, NS
         tableView.rowHeight = 38
         tableView.style = .inset
         tableView.usesAlternatingRowBackgroundColors = false
+        tableView.allowsMultipleSelection = true
         tableView.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
         tableView.dataSource = self
         tableView.delegate = self
@@ -71,7 +73,7 @@ final class SearchResultsController: NSViewController, NSTableViewDataSource, NS
         index >= 0 && index < rows.count ? rows[index] : nil
     }
 
-    func update(rows newRows: [SearchResultsView.Row], selected: NodeID?) {
+    func update(rows newRows: [SearchResultsView.Row], selected: [NodeID]) {
         isSyncing = true
         defer { isSyncing = false }
         if newRows.map(\.id) != rows.map(\.id) {
@@ -83,11 +85,9 @@ final class SearchResultsController: NSViewController, NSTableViewDataSource, NS
                 (rowView.view(atColumn: 0) as? SearchResultCell)?.configure(rows[index])
             }
         }
-        if let selected, let index = rows.firstIndex(where: { $0.id == selected }) {
-            if tableView.selectedRow != index { tableView.selectRowIndexes([index], byExtendingSelection: false) }
-        } else if tableView.selectedRow >= 0 {
-            tableView.deselectAll(nil)
-        }
+        let wanted = Set(selected)
+        let indexes = IndexSet(rows.indices.filter { wanted.contains(rows[$0].id) })
+        if tableView.selectedRowIndexes != indexes { tableView.selectRowIndexes(indexes, byExtendingSelection: false) }
     }
 
     func numberOfRows(in tableView: NSTableView) -> Int { rows.count }
@@ -101,8 +101,9 @@ final class SearchResultsController: NSViewController, NSTableViewDataSource, NS
     }
 
     func tableViewSelectionDidChange(_ notification: Notification) {
-        guard !isSyncing, let id = row(tableView.selectedRow)?.id else { return }
-        model.reveal(id)
+        guard !isSyncing else { return }
+        let ids = tableView.selectedRowIndexes.compactMap { row($0)?.id }
+        if !ids.isEmpty { model.select(searchResults: ids) }
     }
 
     func tableView(_ tableView: NSTableView, typeSelectStringFor tableColumn: NSTableColumn?, row index: Int) -> String? {
@@ -117,6 +118,15 @@ final class SearchResultsController: NSViewController, NSTableViewDataSource, NS
         menu.removeAllItems()
         guard let id = row(tableView.clickedRow)?.id else { return }
         let model = self.model
+        let selected = tableView.selectedRowIndexes
+        if selected.count > 1, selected.contains(tableView.clickedRow) {
+            let ids = selected.compactMap { row($0)?.id }
+            menu.addItem(ClosureMenuItem("Reveal \(ids.count) Items in Finder") { model.revealInFinder(ids) })
+            menu.addItem(ClosureMenuItem("Copy Paths") { model.copyPaths(ids) })
+            menu.addItem(.separator())
+            menu.addItem(ClosureMenuItem("Move \(ids.count) Items to Trash") { model.moveToTrash(ids) })
+            return
+        }
         menu.addItem(ClosureMenuItem("Show in Columns") { model.showInColumns(id) })
         menu.addItem(ClosureMenuItem("Reveal in Finder") { model.revealInFinder(id) })
         menu.addItem(ClosureMenuItem("Copy Path") { model.copyPath(id) })
