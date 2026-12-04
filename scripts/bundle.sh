@@ -21,10 +21,13 @@ cp Support/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 IDENTITY="${CODESIGN_IDENTITY:-}"
 IDENTITY_NAME="${CODESIGN_IDENTITY:-}"
 if [ -z "$IDENTITY" ]; then
-  # The certificate from make-signing-cert.sh (made as "Cleaner …" before the rename).
-  for name in "Hoardscope Local Code Signing" "Cleaner Local Code Signing"; do
-    # Not finding a certificate is fine (|| true): pipefail would otherwise end the script here.
-    IDENTITY="$( (security find-certificate -c "$name" -Z 2>/dev/null || true) | awk '/SHA-1/ {print $3}')"
+  # "Hoardscope": the release certificate (see RELEASING.md). Otherwise the one from
+  # make-signing-cert.sh ("Cleaner …" if it was made before the rename).
+  for name in "Hoardscope" "Hoardscope Local Code Signing" "Cleaner Local Code Signing"; do
+    # Exact name match (find-certificate -c matches substrings). Not finding one is fine (|| true):
+    # pipefail would otherwise end the script here. Self-signed identities count as "not trusted".
+    IDENTITY="$( (security find-identity -p codesigning 2>/dev/null || true) \
+      | grep -F "\"$name\"" | awk 'NR == 1 {print $2}')"
     if [ -n "$IDENTITY" ]; then IDENTITY_NAME="$name"; break; fi
   done
 fi

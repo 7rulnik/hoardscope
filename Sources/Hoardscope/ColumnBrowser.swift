@@ -584,6 +584,9 @@ final class RowView: NSTableCellView {
             : mark.map { "\($0.title). \($0.detail)" }
             ?? (hotFolder ? "Contains some of the largest files" : nil)
         if tip != toolTip { toolTip = tip }
+        // VoiceOver: say what the symbols and colors show (regenerable kind, Git, locked, hot…).
+        icon.setAccessibilityLabel(mark?.title ?? (isDirectory ? "Folder" : "File"))
+        badge.setAccessibilityLabel(badge.isHidden ? nil : tip)
         applyColors()
     }
 

@@ -13,9 +13,11 @@ set -euo pipefail
 NAME="${1:-Hoardscope Local Code Signing}"
 KEYCHAIN="$HOME/Library/Keychains/login.keychain-db"
 
-if security find-certificate -c "$NAME" "$KEYCHAIN" >/dev/null 2>&1; then
+# Exact name match (find-certificate -c would also match longer names that contain this one).
+EXISTING="$( (security find-identity -p codesigning "$KEYCHAIN" 2>/dev/null || true) | grep -F "\"$NAME\"" | awk 'NR == 1 {print $2}')"
+if [ -n "$EXISTING" ]; then
   echo "Already there: $NAME"
-  security find-certificate -c "$NAME" -Z "$KEYCHAIN" | awk '/SHA-1/ {print "SHA-1: " $3}'
+  echo "SHA-1: $EXISTING"
   exit 0
 fi
 

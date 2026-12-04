@@ -77,23 +77,30 @@ enum ScanStore {
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
         let directory = caches.appendingPathComponent(Bundle.main.bundleIdentifier ?? "Hoardscope", isDirectory: true)
             .appendingPathComponent("Scans", isDirectory: true)
-        migrateFromCleaner(caches: caches, to: directory)
+        migrateLegacyScans(caches: caches, to: directory)
         return directory
     }()
     static let fileExtension = "scan"
 
-    /// The app used to be called Cleaner (bundle id local.cleaner.Cleaner, files *.cleanerscan): move
-    /// its saved scans and recent list over once, so they keep opening instantly.
-    private static func migrateFromCleaner(caches: URL, to directory: URL) {
+    /// Earlier bundle ids of the app (newest first) and their saved-scan file extensions: before
+    /// release it was io.github.v7rulnik.Hoardscope, and before that Cleaner (local.cleaner.Cleaner,
+    /// *.cleanerscan). Their saved scans and recent list move over once, so they keep opening instantly.
+    private static let legacyStores = [("io.github.v7rulnik.Hoardscope", "scan"), ("local.cleaner.Cleaner", "cleanerscan")]
+
+    private static func migrateLegacyScans(caches: URL, to directory: URL) {
         let fm = FileManager.default
-        let legacy = caches.appendingPathComponent("local.cleaner.Cleaner/Scans", isDirectory: true)
-        guard !fm.fileExists(atPath: directory.path), fm.fileExists(atPath: legacy.path) else { return }
-        try? fm.createDirectory(at: directory.deletingLastPathComponent(), withIntermediateDirectories: true)
-        guard (try? fm.moveItem(at: legacy, to: directory)) != nil else { return }
-        for name in (try? fm.contentsOfDirectory(atPath: directory.path)) ?? [] where name.hasSuffix(".cleanerscan") {
-            let from = directory.appendingPathComponent(name)
-            let to = from.deletingPathExtension().appendingPathExtension(fileExtension)
-            try? fm.moveItem(at: from, to: to)
+        guard !fm.fileExists(atPath: directory.path) else { return }
+        for (bundleID, legacyExtension) in legacyStores {
+            let legacy = caches.appendingPathComponent("\(bundleID)/Scans", isDirectory: true)
+            guard legacy.standardizedFileURL != directory.standardizedFileURL, fm.fileExists(atPath: legacy.path) else { continue }
+            try? fm.createDirectory(at: directory.deletingLastPathComponent(), withIntermediateDirectories: true)
+            guard (try? fm.moveItem(at: legacy, to: directory)) != nil else { return }
+            for name in (try? fm.contentsOfDirectory(atPath: directory.path)) ?? [] where name.hasSuffix("." + legacyExtension) {
+                let from = directory.appendingPathComponent(name)
+                let to = from.deletingPathExtension().appendingPathExtension(fileExtension)
+                if from != to { try? fm.moveItem(at: from, to: to) }
+            }
+            return
         }
     }
 

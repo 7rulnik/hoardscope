@@ -86,6 +86,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, @preconcurrency QLPrev
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 
     func applicationWillTerminate(_ notification: Notification) {
+        if let scratch = LaunchOptions.scratchStore {
+            try? FileManager.default.removeItem(at: scratch)  // a test run leaves nothing behind
+            return
+        }
         model.saveNow()  // so the next launch reopens this scan instantly
     }
 
@@ -130,6 +134,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, @preconcurrency QLPrev
 ///   --scan <path>         start scanning a folder right away
 ///   --snapshot <png>      save a PNG of the window (after the scan, if any), then quit
 ///   --reveal-largest      (with --scan) select the largest file once the scan is done
+///   --reveal <path>       (with --scan) select this item (relative to the scanned folder)
 ///   --search <text>       (with --scan) search names once the scan is done
 ///   --regenerable         (with --scan) turn on the Regenerable filter once the scan is done
 ///   --window-size WxH     resize the window first (for checking layouts)
@@ -137,6 +142,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, @preconcurrency QLPrev
 ///   --self-test           drive the real UI on a temporary folder (navigation, Move to Trash), then quit
 ///   --scratch-store       keep saved scans and recent folders in a temporary folder (for test runs)
 enum LaunchOptions {
+    /// Set by --scratch-store; removed when the app quits.
+    @MainActor static var scratchStore: URL?
+
     @MainActor static func apply(to model: ScanModel) async {
         let args = CommandLine.arguments
         func value(_ flag: String) -> String? {
@@ -148,8 +156,10 @@ enum LaunchOptions {
         default: break
         }
         if args.contains("--scratch-store") {
-            ScanStore.directoryOverride = FileManager.default.temporaryDirectory
+            let scratch = FileManager.default.temporaryDirectory
                 .appendingPathComponent("hoardscope-scratch-\(ProcessInfo.processInfo.processIdentifier)")
+            scratchStore = scratch
+            ScanStore.directoryOverride = scratch
         }
         if args.contains("--self-test") {
             let ok = await SelfTest.run(model: model)
@@ -173,6 +183,10 @@ enum LaunchOptions {
 
         while model.phase == .scanning {
             try? await Task.sleep(for: .milliseconds(100))
+        }
+        if let relative = value("--reveal"), let tree = model.tree,
+           let id = tree.node(atPath: (tree.rootPath as NSString).appendingPathComponent(relative)) {
+            model.reveal(id)
         }
         if args.contains("--reveal-largest"), let tree = model.tree, let file = tree.largestFile(under: tree.root) {
             model.reveal(file)

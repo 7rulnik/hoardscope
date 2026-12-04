@@ -7,6 +7,11 @@ the largest files are always in view, so you can find what is eating your disk i
 Hoardscope only analyzes. It doesn't run cleanup rules or delete anything on its own: you decide what
 goes, and anything you remove goes to the Trash, with Undo.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshot-dark.png">
+  <img alt="Hoardscope showing a folder tree in columns sorted by size, with node_modules, .git and build folders marked, and the largest files listed on the right" src="docs/screenshot-light.png">
+</picture>
+
 ## Features
 
 - **Fast scans.** It reads directories in bulk (`getattrlistbulk`) on several threads. A startup disk
@@ -44,15 +49,18 @@ macOS 15 (Sequoia) or later. Building from source needs Xcode 26 or a Swift 6.2 
 
 ## Install
 
-Releases come as a DMG (open it and drag Hoardscope to Applications) or through Homebrew:
+Download the DMG from [Releases](https://github.com/7rulnik/hoardscope/releases), open it and drag
+Hoardscope to Applications. Or use Homebrew:
 
 ```sh
-brew install --cask v7rulnik/tap/hoardscope
+brew install --cask 7rulnik/hoardscope/hoardscope
 ```
 
 > [!NOTE]
-> Builds that aren't signed with an Apple Developer ID and notarized are blocked by Gatekeeper on
-> first launch. To allow one, open **System Settings → Privacy & Security** and click **Open Anyway**.
+> Hoardscope is signed with the project's own certificate but not notarized by Apple, so macOS
+> blocks the first launch. Open it once, then go to **System Settings → Privacy & Security** and
+> click **Open Anyway**. Every release is signed with the same certificate, so Full Disk Access stays
+> granted when you update.
 
 ### Full Disk Access
 
@@ -81,7 +89,9 @@ Other scripts:
 | `scripts/make-dmg.sh` | Builds `dist/Hoardscope-<version>.dmg` and prints its SHA-256. With `CODESIGN_IDENTITY="Developer ID Application: …"` and `NOTARY_PROFILE=…` it also signs with the hardened runtime, notarizes and staples. |
 | `scripts/make-icon.swift` | Redraws `Support/AppIcon.icns` (and a PNG preview) from vector code. |
 
-`packaging/homebrew/hoardscope.rb` is the Homebrew cask template for a tap.
+`packaging/homebrew/hoardscope.rb` is the Homebrew cask, published in
+[7rulnik/homebrew-hoardscope](https://github.com/7rulnik/homebrew-hoardscope). How releases are
+made is in [RELEASING.md](RELEASING.md).
 
 ### Tests
 
@@ -112,7 +122,7 @@ Run `dscan --help` for every option.
   per entry), saved scans (LZ4-compressed), FSEvents-driven refresh, search, the regenerable-folder
   rules, and the reclaimable-space estimate.
 - `Sources/Hoardscope` is the app: SwiftUI, with AppKit table views for the columns.
-- Saved scans live in `~/Library/Caches/io.github.v7rulnik.Hoardscope/Scans`. Up to ten recent folders
+- Saved scans live in `~/Library/Caches/io.github.7rulnik.Hoardscope/Scans`. Up to ten recent folders
   are kept. A folder that drops off the list takes its saved scan with it.
 
 The list of regenerable folders was cross-checked against [Mole](https://github.com/tw93/Mole)'s

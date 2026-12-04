@@ -1,26 +1,33 @@
-# Homebrew cask for Hoardscope. A template for a tap: a GitHub repo named homebrew-tap with this file
-# at Casks/hoardscope.rb, installed with `brew install --cask v7rulnik/tap/hoardscope`.
+# Homebrew cask for Hoardscope. Published in the tap github.com/7rulnik/homebrew-hoardscope (as
+# Casks/hoardscope.rb there) and installed with `brew install --cask 7rulnik/hoardscope/hoardscope`.
 #
-# For each release: set `version` and `sha256` (scripts/make-dmg.sh prints the checksum), and attach
-# the DMG to the GitHub release under the name in `url`.
-# Homebrew's own cask repository only takes apps signed with a Developer ID and notarized. A tap has
-# no such rule, but an unsigned app then needs "Open Anyway" in Privacy & Security on first launch.
+# For each release: set `version` and `sha256` (scripts/make-dmg.sh prints the checksum), attach
+# the DMG to the GitHub release under the name in `url`, and copy this file to the tap.
 cask "hoardscope" do
   version "0.1"
   sha256 "REPLACE_WITH_SHA256_FROM_MAKE_DMG"
 
-  url "https://github.com/v7rulnik/hoardscope/releases/download/v#{version}/Hoardscope-#{version}.dmg"
+  url "https://github.com/7rulnik/hoardscope/releases/download/v#{version}/Hoardscope-#{version}.dmg"
   name "Hoardscope"
   desc "Disk space analyzer: scan once, then browse folders by size instantly"
-  homepage "https://github.com/v7rulnik/hoardscope"
+  homepage "https://github.com/7rulnik/hoardscope"
 
   depends_on macos: ">= :sequoia"
 
   app "Hoardscope.app"
 
+  caveats <<~EOS
+    Hoardscope is signed with the project's own certificate, not notarized by Apple, so macOS
+    blocks the first launch. Open it once, then click "Open Anyway" in
+    System Settings → Privacy & Security.
+
+    To see everything on disk, also add Hoardscope under
+    System Settings → Privacy & Security → Full Disk Access.
+  EOS
+
   zap trash: [
-    "~/Library/Caches/io.github.v7rulnik.Hoardscope",
-    "~/Library/Preferences/io.github.v7rulnik.Hoardscope.plist",
-    "~/Library/Saved Application State/io.github.v7rulnik.Hoardscope.savedState",
+    "~/Library/Caches/io.github.7rulnik.Hoardscope",
+    "~/Library/Preferences/io.github.7rulnik.Hoardscope.plist",
+    "~/Library/Saved Application State/io.github.7rulnik.Hoardscope.savedState",
   ]
 end
