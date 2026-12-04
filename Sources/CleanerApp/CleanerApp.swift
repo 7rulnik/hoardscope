@@ -122,6 +122,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, @preconcurrency QLPrev
 ///   --reveal-largest      (with --scan) select the largest file once the scan is done
 ///   --search <text>       (with --scan) search names once the scan is done
 ///   --regenerable         (with --scan) turn on the Regenerable filter once the scan is done
+///   --window-size WxH     resize the window first (for checking layouts)
 ///   --self-test           drive the real UI on a temporary folder (navigation, Move to Trash), then quit
 enum LaunchOptions {
     @MainActor static func apply(to model: ScanModel) async {
@@ -132,6 +133,12 @@ enum LaunchOptions {
         if args.contains("--self-test") {
             let ok = await SelfTest.run(model: model)
             exit(ok ? 0 : 1)
+        }
+        if let size = value("--window-size")?.split(separator: "x").compactMap({ Double($0) }), size.count == 2 {
+            try? await Task.sleep(for: .milliseconds(300))
+            if let window = NSApp.windows.first(where: \.isVisible) {
+                window.setContentSize(NSSize(width: size[0], height: size[1]))
+            }
         }
         guard let path = value("--scan") else {
             if let snapshot = value("--snapshot") {  // start screen

@@ -157,53 +157,126 @@ struct StartView: View {
     let model: ScanModel
     let targets: [ScanTarget]
     @State private var recents: [ScanTarget] = []
+    /// Recent folders shown here; the Scan menu lists them all.
+    static let shownRecents = 6
 
     var body: some View {
-        VStack(spacing: 22) {
-            VStack(spacing: 6) {
-                Image(systemName: "chart.bar.doc.horizontal")
-                    .font(.system(size: 44, weight: .light))
-                    .foregroundStyle(.secondary)
+        // Scrolls when the window is too short (small screens, the 480 pt minimum); otherwise the
+        // content sits centered as before.
+        GeometryReader { proxy in
+            ScrollView {
+                content
+                    .padding(32)
+                    .frame(maxWidth: .infinity, minHeight: proxy.size.height)
+            }
+            .scrollBounceBehavior(.basedOnSize)
+        }
+        .onAppear { recents = RecentScans.targets(excluding: targets) }
+    }
+
+    private var content: some View {
+        VStack(spacing: 18) {
+            VStack(spacing: 4) {
                 Text("What should Cleaner look at?")
                     .font(.title2.weight(.semibold))
                 Text("One scan, then browse instantly — sizes are kept in memory.")
                     .foregroundStyle(.secondary)
             }
-            VStack(spacing: 8) {
-                ForEach(targets) { target in
-                    Button { model.open(target) } label: { TargetRow(target: target) }
-                        .buttonStyle(.plain)
+            // Drives and recent folders side by side when the window is wide enough (it usually is);
+            // stacked otherwise.
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .top, spacing: 24) {
+                    drives.frame(width: 340)
+                    if !recents.isEmpty { recentFolders.frame(width: 340) }
                 }
-                if !recents.isEmpty {
-                    Text("Recent Folders")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.top, 8)
-                    ForEach(recents) { target in
-                        Button { model.open(target) } label: { TargetRow(target: target) }
-                            .buttonStyle(.plain)
-                            .contextMenu {
-                                Button("Remove from Recents and Delete Saved Scan") {
-                                    RecentScans.forget(target.path)
-                                    recents = RecentScans.targets(excluding: targets)
-                                }
-                            }
-                    }
+                VStack(spacing: 14) {
+                    drives
+                    if !recents.isEmpty { recentFolders }
                 }
-                Button("Choose Folder…") { model.chooseFolderAndScan() }
-                    .padding(.top, 4)
+                .frame(maxWidth: 380)
             }
-            .frame(maxWidth: 380)
-            .onAppear { recents = RecentScans.targets(excluding: targets) }
+            Button("Choose Folder…") { model.chooseFolderAndScan() }
             if !model.hasFullDiskAccess {
                 FullDiskAccessNotice(unreadable: nil)
                     .frame(maxWidth: 480)
                     .clipShape(RoundedRectangle(cornerRadius: 10))
             }
         }
-        .padding(40)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var drives: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            sectionTitle("Drives")
+            ForEach(targets) { target in
+                Button { model.open(target) } label: { TargetRow(target: target) }
+                    .buttonStyle(.plain)
+            }
+        }
+    }
+
+    private func sectionTitle(_ text: String) -> some View {
+        Text(text)
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(.secondary)
+            .padding(.leading, 2)
+    }
+
+    /// One-line rows in one box, so even a full list stays short.
+    private var recentFolders: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            sectionTitle("Recent Folders")
+            VStack(spacing: 0) {
+                ForEach(Array(recents.prefix(Self.shownRecents).enumerated()), id: \.element.id) { index, target in
+                    if index > 0 { Divider().padding(.leading, 34) }
+                    Button { model.open(target) } label: { RecentRow(target: target) }
+                        .buttonStyle(.plain)
+                        .contextMenu {
+                            Button("Remove from Recents and Delete Saved Scan") {
+                                RecentScans.forget(target.path)
+                                recents = RecentScans.targets(excluding: targets)
+                            }
+                        }
+                }
+            }
+            .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 10))
+            if recents.count > Self.shownRecents {
+                Text("\(recents.count - Self.shownRecents) more in the Scan menu")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
+private struct RecentRow: View {
+    let target: ScanTarget
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: target.systemImage)
+                .foregroundStyle(.secondary)
+                .frame(width: 16)
+            Text(target.name)
+                .lineLimit(1)
+                .layoutPriority(1)
+            Text((target.path as NSString).abbreviatingWithTildeInPath)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            Spacer(minLength: 6)
+            if let saved = ScanStore.savedDate(forTarget: target.path) {
+                Text(saved.formatted(.relative(presentation: .named, unitsStyle: .abbreviated)))
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+                    .fixedSize()
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .contentShape(Rectangle())
+        .help(target.path)
     }
 }
 
