@@ -85,7 +85,7 @@ final class ColumnBrowserController: NSViewController {
             columns = []
             return
         }
-        let reloadAll = newRevision != revision || newHighlight != highlight
+        let treeOrHighlightChanged = newRevision != revision || newHighlight != highlight
         revision = newRevision
         highlight = newHighlight
 
@@ -97,8 +97,10 @@ final class ColumnBrowserController: NSViewController {
                 columns.append(column)
                 document.addSubview(column.container)
                 column.show(folder, in: tree)
-            } else if columns[i].folder != folder || reloadAll {
+            } else if columns[i].folder != folder {
                 columns[i].show(folder, in: tree)
+            } else if treeOrHighlightChanged {
+                columns[i].update(in: tree)
             }
             columns[i].setSelected(i + 1 < selection.count ? selection[i + 1] : nil)
         }
@@ -150,6 +152,8 @@ final class BrowserColumn: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     private(set) var folder: NodeID?
     private var tree: FileTree?
     private var children: FileTree.Children?
+    /// The rows as last loaded, to tell whether a tree change altered this column's list.
+    private var rowIDs: [NodeID] = []
     private var folderSize: UInt64 = 0
     private var isSyncing = false
     private unowned let controller: ColumnBrowserController
@@ -211,10 +215,33 @@ final class BrowserColumn: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         self.folder = folder
         self.tree = tree
         children = tree.children(folder)
+        rowIDs = Array(children!)
         folderSize = tree.size(folder)
         isSyncing = true
         tableView.reloadData()
         isSyncing = false
+    }
+
+    /// The tree changed somewhere. If this column still lists the same children in the same order
+    /// (the common case — most changes happen elsewhere), only refresh the cells on screen; a full
+    /// `reloadData` makes the table build every visible row from scratch.
+    func update(in tree: FileTree) {
+        guard let folder else { return }
+        let fresh = tree.children(folder)
+        guard fresh.count == rowIDs.count, fresh.elementsEqual(rowIDs) else { return show(folder, in: tree) }
+        children = fresh
+        folderSize = tree.size(folder)
+        tableView.enumerateAvailableRowViews { rowView, row in
+            if let cell = rowView.view(atColumn: 0) as? RowView { configure(cell, row: row) }
+        }
+    }
+
+    private func configure(_ cell: RowView, row: Int) {
+        guard let tree, let id = child(at: row) else { return }
+        let highlight = controller.highlight
+        cell.configure(tree: tree, id: id, parentSize: folderSize,
+                       hotFile: highlight && controller.model.hotFiles.contains(id),
+                       hotFolder: highlight && controller.model.hotFolders.contains(id))
     }
 
     func setSelected(_ id: NodeID?) {
@@ -233,12 +260,9 @@ final class BrowserColumn: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     func numberOfRows(in tableView: NSTableView) -> Int { rowCount }
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
-        guard let tree, let id = child(at: row) else { return nil }
+        guard child(at: row) != nil else { return nil }
         let cell = tableView.makeView(withIdentifier: RowView.identifier, owner: nil) as? RowView ?? RowView()
-        let highlight = controller.highlight
-        cell.configure(tree: tree, id: id, parentSize: folderSize,
-                       hotFile: highlight && controller.model.hotFiles.contains(id),
-                       hotFolder: highlight && controller.model.hotFolders.contains(id))
+        configure(cell, row: row)
         return cell
     }
 
@@ -356,8 +380,7 @@ final class RowView: NSTableCellView {
         name.font = .systemFont(ofSize: 13)
         size.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
         size.alignment = .right
-        chevron.image = NSImage(systemSymbolName: "chevron.right", accessibilityDescription: nil)?
-            .withSymbolConfiguration(.init(pointSize: 10, weight: .semibold))
+        chevron.image = Self.chevronImage
         chevron.contentTintColor = .tertiaryLabelColor
         badge.symbolConfiguration = .init(pointSize: 11, weight: .regular)
 
@@ -389,6 +412,16 @@ final class RowView: NSTableCellView {
 
     @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
 
+    private static let chevronImage = NSImage(systemSymbolName: "chevron.right", accessibilityDescription: nil)?
+        .withSymbolConfiguration(.init(pointSize: 10, weight: .semibold))
+    private static var symbols: [String: NSImage] = [:]
+    private static func symbol(_ name: String) -> NSImage? {
+        if let cached = symbols[name] { return cached }
+        let image = NSImage(systemSymbolName: name, accessibilityDescription: nil)
+        symbols[name] = image
+        return image
+    }
+
     func configure(tree: FileTree, id: NodeID, parentSize: UInt64, hotFile: Bool, hotFolder: Bool) {
         let bytes = tree.size(id)
         let isDirectory = tree.isDirectory(id)
@@ -397,7 +430,11 @@ final class RowView: NSTableCellView {
         size.stringValue = Format.bytes(bytes)
         icon.image = Icons.icon(for: tree.name(id), kind: tree.kind(id))
         chevron.isHidden = !isDirectory
-        fraction = parentSize > 0 ? CGFloat(Double(bytes) / Double(parentSize)) : 0
+        let newFraction = parentSize > 0 ? CGFloat(Double(bytes) / Double(parentSize)) : 0
+        if newFraction != fraction {
+            fraction = newFraction
+            needsLayout = true
+        }
 
         barColor = hotFile ? .systemOrange.withAlphaComponent(0.32) : .labelColor.withAlphaComponent(0.08)
         sizeColor = hotFile ? .systemOrange : .secondaryLabelColor
@@ -408,16 +445,16 @@ final class RowView: NSTableCellView {
             else if flags.contains(.mountPoint) || flags.contains(.firmlink) { ("arrow.turn.up.right", .secondaryLabelColor) }
             else if hotFolder { ("flame.fill", .systemOrange) }
             else { (nil, .clear) }
-        badge.image = symbol.flatMap { NSImage(systemSymbolName: $0, accessibilityDescription: nil) }
+        badge.image = symbol.flatMap(Self.symbol)
         badge.contentTintColor = tint
         badge.isHidden = symbol == nil
-        toolTip = flags.contains(.unreadable) ? "Not readable — Full Disk Access is needed"
+        let tip = flags.contains(.unreadable) ? "Not readable — Full Disk Access is needed"
             : flags.contains(.dataless) ? "In iCloud, not stored on this Mac"
             : flags.contains(.mountPoint) ? "Another volume is mounted here (not scanned)"
             : flags.contains(.firmlink) ? "Firmlink — its contents are counted where they really live"
             : hotFolder ? "Contains some of the largest files" : nil
+        if tip != toolTip { toolTip = tip }
         applyColors()
-        needsLayout = true
     }
 
     override var backgroundStyle: NSView.BackgroundStyle {

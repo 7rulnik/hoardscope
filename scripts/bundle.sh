@@ -1,13 +1,14 @@
 #!/bin/bash
-# Builds Cleaner.app into .build/. Set CODESIGN_IDENTITY to sign with a real certificate;
-# the default ad-hoc signature changes on every build, so macOS forgets Full Disk Access.
+# Builds Cleaner.app into .build/ (or OUTPUT=path/Name.app). Set CODESIGN_IDENTITY to sign with a
+# real certificate; the default ad-hoc signature changes on every build, so macOS forgets Full Disk
+# Access granted to the previous build.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 CONFIG="${CONFIG:-release}"
 swift build -c "$CONFIG" --product Cleaner
 
-APP=".build/Cleaner.app"
+APP="${OUTPUT:-.build/Cleaner.app}"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp ".build/$CONFIG/Cleaner" "$APP/Contents/MacOS/Cleaner"

@@ -112,7 +112,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, @preconcurrency QLPrev
 /// Command-line options:
 ///   --scan <path>         start scanning a folder right away
 ///   --snapshot <png>      save a PNG of the window (after the scan, if any), then quit
-///   --reveal-largest      (with --snapshot) select the largest file first
+///   --reveal-largest      (with --scan) select the largest file once the scan is done
 ///   --self-test           drive the real UI on a temporary folder (navigation, Move to Trash), then quit
 enum LaunchOptions {
     @MainActor static func apply(to model: ScanModel) async {
@@ -134,11 +134,11 @@ enum LaunchOptions {
         }
         model.scan(.folder(URL(fileURLWithPath: path)))
 
-        guard let snapshot = value("--snapshot") else { return }
         while model.phase == .scanning { try? await Task.sleep(for: .milliseconds(100)) }
         if args.contains("--reveal-largest"), let tree = model.tree, let file = tree.largestFile(under: tree.root) {
             model.reveal(file)
         }
+        guard let snapshot = value("--snapshot") else { return }
         try? await Task.sleep(for: .seconds(1))
         if !snapshotMainWindow(to: snapshot) { FileHandle.standardError.write(Data("snapshot failed\n".utf8)) }
         NSApp.terminate(nil)

@@ -155,6 +155,12 @@ final class ScanModel {
 
     /// Directories waiting to be re-read from disk (value: deep), processed by `drainRefreshes`.
     private var pendingRefresh: [NodeID: Bool] = [:]
+    /// Some pending refresh was asked for by the user (Undo, Redo): show its result right away.
+    private var pendingIsUrgent = false
+    /// Background changes (file-system events) update the UI at most this often.
+    static let backgroundUpdateInterval: Duration = .seconds(2)
+    private var lastTreeUpdate = ContinuousClock.now - .seconds(60)
+    private var deferredTreeUpdate: Task<Void, Never>?
     private var refreshTask: Task<Void, Never>?
     private(set) var isRefreshing = false
     /// Select this item once a refresh brings it (back) into the tree — e.g. after Undo.
@@ -253,6 +259,7 @@ final class ScanModel {
     /// Back to the start screen; the scan is saved first so reopening it is instant.
     func closeScan() async {
         saveTask?.cancel()
+        saveTask = nil
         await save()
         reset(for: nil)
         phase = .idle
@@ -265,6 +272,9 @@ final class ScanModel {
         }
         isDirty = false
         saveTask?.cancel()
+        saveTask = nil
+        deferredTreeUpdate?.cancel()
+        deferredTreeUpdate = nil
         cancelScan()
         stopWatching()
         self.target = target
@@ -334,7 +344,7 @@ final class ScanModel {
         case .changed(let changes, let upTo):
             pendingEventID = max(pendingEventID, upTo)
             let work = tree.directoriesToRefresh(for: changes.filter { !ScanStore.contains($0.path) })
-            for item in work { scheduleRefresh([item.directory], deep: item.deep) }
+            for item in work { scheduleRefresh([item.directory], deep: item.deep, urgent: false) }
             if pendingRefresh.isEmpty, refreshTask == nil { tree.eventID = pendingEventID }
         case .historyDone:
             isCatchingUp = false
@@ -345,11 +355,14 @@ final class ScanModel {
 
     // MARK: Saving
 
+    /// Saves within `delay`. Further changes meanwhile ride along with that save instead of
+    /// pushing it back (on a busy disk changes never stop, so a debounce would never fire).
     private func saveSoon(after delay: Duration = .seconds(60)) {
-        saveTask?.cancel()
+        if delay == .zero { saveTask?.cancel() } else if saveTask != nil { return }
         saveTask = Task {
             try? await Task.sleep(for: delay)
             guard !Task.isCancelled else { return }
+            saveTask = nil
             await save()
         }
     }
@@ -508,8 +521,9 @@ final class ScanModel {
 
     /// Re-reads these directories off the main thread and applies the result, keeping everything
     /// that didn't change. Requests made while one batch runs are merged into the next.
-    func scheduleRefresh(_ dirs: [NodeID], deep: Bool = false) {
+    func scheduleRefresh(_ dirs: [NodeID], deep: Bool = false, urgent: Bool = true) {
         for d in dirs { pendingRefresh[d] = (pendingRefresh[d] ?? false) || deep }
+        if urgent { pendingIsUrgent = true }
         guard refreshTask == nil else { return }
         refreshTask = Task {
             await drainRefreshes()
@@ -522,7 +536,9 @@ final class ScanModel {
         while let tree, !pendingRefresh.isEmpty {
             isRefreshing = true
             let batch = pendingRefresh
+            let urgent = pendingIsUrgent
             pendingRefresh = [:]
+            pendingIsUrgent = false
             // Parents first: a parent's refresh may already drop a child that is also queued.
             let requests = batch
                 .filter { !tree.isRemoved($0.key) }
@@ -535,14 +551,31 @@ final class ScanModel {
                     for m in more { pendingRefresh[m] = true }
                 }
             }
-            treeChanged()
+            if urgent { treeChanged() } else { treeChangedInBackground() }
         }
         // Everything received so far is applied now.
         if let tree { tree.eventID = max(tree.eventID, pendingEventID) }
     }
 
+    /// A change nobody is waiting for (file-system events): the tree itself is already updated, but
+    /// the UI and derived lists are refreshed at most every `backgroundUpdateInterval`. On a whole
+    /// disk something changes every second, and redrawing for each of those adds up.
+    private func treeChangedInBackground() {
+        guard deferredTreeUpdate == nil else { return }
+        let due = lastTreeUpdate + Self.backgroundUpdateInterval
+        if ContinuousClock.now >= due { return treeChanged() }
+        deferredTreeUpdate = Task {
+            try? await Task.sleep(until: due, clock: .continuous)
+            guard !Task.isCancelled else { return }
+            treeChanged()
+        }
+    }
+
     /// After any in-place change: drop selection entries that no longer exist, update derived lists.
     private func treeChanged() {
+        lastTreeUpdate = .now
+        deferredTreeUpdate?.cancel()
+        deferredTreeUpdate = nil
         guard let tree else { return }
         if let cut = selection.firstIndex(where: tree.isRemoved) { selection = Array(selection[..<cut]) }
         if let scope = largestScope, tree.isRemoved(scope) {
