@@ -158,6 +158,8 @@ final class BrowserColumn: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     private var tree: FileTree?
     /// The rows, in display order: the tree's size order, or sorted by name.
     private var rowIDs: [NodeID] = []
+    /// The row selected in this column, to tell a new selection from a refresh of the same one.
+    private var selectedID: NodeID?
     private var folderSize: UInt64 = 0
     private var isSyncing = false
     private unowned let controller: ColumnBrowserController
@@ -216,6 +218,7 @@ final class BrowserColumn: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     }
 
     func show(_ folder: NodeID, in tree: FileTree) {
+        let otherFolder = folder != self.folder
         self.folder = folder
         self.tree = tree
         rowIDs = Self.rows(of: folder, in: tree, order: controller.sortOrder)
@@ -223,6 +226,11 @@ final class BrowserColumn: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         isSyncing = true
         tableView.reloadData()
         isSyncing = false
+        if otherFolder {
+            // A column reused for another folder starts at the top, not at the old one's offset.
+            selectedID = nil
+            tableView.scroll(.zero)
+        }
     }
 
     /// The tree changed somewhere. If this column still lists the same children in the same order
@@ -268,12 +276,16 @@ final class BrowserColumn: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     func setSelected(_ id: NodeID?) {
         isSyncing = true
         defer { isSyncing = false }
+        let isNewSelection = id != selectedID
+        selectedID = id
         guard let id, let row = rowIDs.firstIndex(of: id) else {
             tableView.deselectAll(nil)
             return
         }
         if tableView.selectedRow != row { tableView.selectRowIndexes([row], byExtendingSelection: false) }
-        tableView.scrollRowToVisible(row)
+        // Bring a new selection into view, but don't fight the user's scrolling when a refresh
+        // (every couple of seconds on a busy disk) re-applies the same selection.
+        if isNewSelection { tableView.scrollRowToVisible(row) }
     }
 
     // MARK: Table

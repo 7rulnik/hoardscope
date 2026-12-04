@@ -209,6 +209,25 @@ import Quartz
                 check(column.numberOfRows == 80 && inner.contentView.bounds.origin.y > 0,
                       "vertical scroll still scrolls inside a long column (y = \(inner.contentView.bounds.origin.y))")
             }
+            // A live update must not yank a scrolled column back to its selected row.
+            if windowIsLive(), let first = tree.children(many).first {
+                model.reveal(first)  // a selected row near the top of the "many" column
+                await settle()
+                if let column = tables().last, let inner = column.enclosingScrollView {
+                    let cg = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: -300, wheel2: 0, wheel3: 0)!
+                    inner.scrollWheel(with: NSEvent(cgEvent: cg)!)
+                    await settle()
+                    let scrolled = inner.contentView.bounds.origin.y
+                    let before = model.revision
+                    try? file("dirA/tick-\(UUID().uuidString.prefix(6)).bin", 5_000)  // something changes on disk
+                    await waitFor { model.revision > before }
+                    await settle()
+                    check(scrolled > 0 && model.revision > before && inner.contentView.bounds.origin.y == scrolled,
+                          "a live update keeps a scrolled column where it is (y \(scrolled) → \(inner.contentView.bounds.origin.y))")
+                }
+            } else {
+                skip("live update keeps a scrolled column in place")
+            }
         }
 
         // Sorting by name and back; the selection survives. (The preference is restored after.)
