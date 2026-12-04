@@ -62,9 +62,14 @@ struct ContentView: View {
                     FullDiskAccessNotice(unreadable: tree.stats.unreadable.count)
                     Divider()
                 }
+                if model.showRegenerable {
+                    RegenerableHeader(model: model)
+                    Divider()
+                }
                 if !model.isFiltering {
                     ColumnBrowser(model: model, revision: model.revision, selection: model.selection,
-                                  highlight: model.highlightLargest, sortOrder: model.sortOrder)
+                                  highlight: model.highlightLargest, sortOrder: model.sortOrder,
+                                  filterRevision: model.regenerableRevision)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     SearchResultsView(model: model)
@@ -329,6 +334,9 @@ struct StatusBar: View {
 
     private func details(_ tree: FileTree, _ id: NodeID) -> String {
         var parts = ["\(Format.bytes(tree.size(id))) on disk"]
+        if let regenerable = model.regenerable?.bytes[id], regenerable != tree.size(id) {
+            parts.append("\(Format.bytes(regenerable)) regenerable")
+        }
         if tree.logicalSize(id) != tree.size(id) { parts.append("\(Format.bytes(tree.logicalSize(id))) logical") }
         if tree.isDirectory(id) { parts.append("\(tree.itemCount(id).formatted()) files") }
         return parts.joined(separator: " · ")
@@ -386,10 +394,6 @@ struct SearchResultsView: View {
     var body: some View {
         let _ = model.revision
         VStack(spacing: 0) {
-            if model.showRegenerable {
-                RegenerableHeader(model: model)
-                Divider()
-            }
             HStack(spacing: 8) {
                 if let r = model.searchResult {
                     Text(summary(r)).monospacedDigit()
@@ -456,8 +460,13 @@ private struct RegenerableHeader: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
                 Image(systemName: "arrow.triangle.2.circlepath").foregroundStyle(.secondary)
-                Text("\(Format.bytes(total)) in folders their tools can recreate")
-                    .font(.headline)
+                if groups.isEmpty, model.regenerable == nil {
+                    Text("Finding folders their tools can recreate…").font(.headline)
+                    ProgressView().controlSize(.mini)
+                } else {
+                    Text("\(Format.bytes(total)) in folders their tools can recreate").font(.headline)
+                    Text("— showing only those and the folders leading to them").foregroundStyle(.secondary)
+                }
                 Spacer()
                 if model.regenerableGroup != nil {
                     Button("Show All") { model.regenerableGroup = nil }.buttonStyle(.link)

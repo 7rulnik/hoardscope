@@ -208,23 +208,36 @@ final class ScanModel {
     }
     private(set) var searchResult: SearchResult?
     private(set) var isSearching = false
-    /// Show only folders their tools recreate (node_modules, build output, caches), whole scan.
+    /// Prunes the columns to folders their tools recreate (node_modules, build output, caches) and
+    /// the folders leading to them, sized by the regenerable bytes they hold.
     var showRegenerable = false {
         didSet {
             guard showRegenerable != oldValue else { return }
             regenerableGroup = nil
             regenerableOverview = []
-            scheduleSearch()
+            scheduleRegenerableIndex()
+            if !searchText.isEmpty { scheduleSearch() }
         }
     }
-    /// Narrows the regenerable list to one kind of folder.
+    /// Narrows the regenerable view to one kind of folder.
     var regenerableGroup: KnownFolder? {
-        didSet { if regenerableGroup != oldValue { scheduleSearch() } }
+        didSet {
+            guard regenerableGroup != oldValue else { return }
+            scheduleRegenerableIndex()
+            if !searchText.isEmpty { scheduleSearch() }
+        }
     }
-    /// Totals per kind for the whole regenerable list, kept while one kind is picked.
+    /// What the pruned columns show; nil when the filter is off or still being computed.
+    private(set) var regenerable: RegenerableIndex?
+    /// Bumped when `regenerable` changes, so the columns reload.
+    private(set) var regenerableRevision = 0
+    /// Totals per kind for the whole regenerable space, kept while one kind is picked.
     private(set) var regenerableOverview: [KnownFolderGroup] = []
-    /// Results replace the columns while searching or filtering.
-    var isFiltering: Bool { !searchText.isEmpty || showRegenerable }
+    private var regenerableTask: Task<Void, Never>?
+    private var lastRegenerableIndex = ContinuousClock.now - .seconds(60)
+    private var deferredRegenerable: Task<Void, Never>?
+    /// The flat results list replaces the columns while searching.
+    var isFiltering: Bool { !searchText.isEmpty }
     private var searchTask: Task<Void, Never>?
     nonisolated static let searchLimit = 500
 
@@ -395,6 +408,9 @@ final class ScanModel {
         tree = nil
         searchText = ""
         showRegenerable = false
+        regenerableTask?.cancel()
+        deferredRegenerable?.cancel()
+        deferredRegenerable = nil
         loadedFromCache = false
         contentsAsOf = nil
         revalidationStarted = nil
@@ -729,16 +745,16 @@ final class ScanModel {
     private func treeChangedInBackground() {
         guard deferredTreeUpdate == nil else { return }
         let due = lastTreeUpdate + Self.backgroundUpdateInterval
-        if ContinuousClock.now >= due { return treeChanged() }
+        if ContinuousClock.now >= due { return treeChanged(background: true) }
         deferredTreeUpdate = Task {
             try? await Task.sleep(until: due, clock: .continuous)
             guard !Task.isCancelled else { return }
-            treeChanged()
+            treeChanged(background: true)
         }
     }
 
     /// After any in-place change: drop selection entries that no longer exist, update derived lists.
-    private func treeChanged() {
+    private func treeChanged(background: Bool = false) {
         lastTreeUpdate = .now
         deferredTreeUpdate?.cancel()
         deferredTreeUpdate = nil
@@ -771,6 +787,69 @@ final class ScanModel {
         isDirty = true
         saveSoon()
         if !searchText.isEmpty { scheduleSearch() }  // keep results current (deleted items drop out)
+        if showRegenerable { refreshRegenerableIndex(background: background) }
+    }
+
+    // MARK: Regenerable view
+
+    /// Recomputes what the pruned columns show (~0.5 s on a whole disk, off the main thread).
+    private func scheduleRegenerableIndex() {
+        regenerableTask?.cancel()
+        guard let tree, showRegenerable else {
+            if regenerable != nil {
+                regenerable = nil
+                regenerableRevision += 1
+            }
+            return
+        }
+        lastRegenerableIndex = .now
+        let group = regenerableGroup
+        regenerableTask = Task {
+            let snapshot = tree.snapshot()
+            let index = await Task.detached(priority: .userInitiated) { snapshot.regenerableIndex(group: group) }.value
+            guard !Task.isCancelled, self.tree === tree, showRegenerable, regenerableGroup == group else { return }
+            regenerable = index
+            if group == nil { regenerableOverview = index.groups }
+            pruneSelectionToRegenerable()
+            regenerableRevision += 1
+        }
+    }
+
+    /// Live updates on a busy disk come every couple of seconds; recompute at most every 10 s for
+    /// those. The user's own changes (trash, undo) recompute right away.
+    private func refreshRegenerableIndex(background: Bool) {
+        let due = lastRegenerableIndex + .seconds(10)
+        if !background || ContinuousClock.now >= due {
+            deferredRegenerable?.cancel()
+            deferredRegenerable = nil
+            return scheduleRegenerableIndex()
+        }
+        guard deferredRegenerable == nil else { return }
+        deferredRegenerable = Task {
+            try? await Task.sleep(until: due, clock: .continuous)
+            guard !Task.isCancelled else { return }
+            deferredRegenerable = nil
+            scheduleRegenerableIndex()
+        }
+    }
+
+    /// Whether `id` appears in the pruned columns: the root, a folder leading to regenerable space,
+    /// or anything inside a regenerable folder.
+    func isVisibleInRegenerableView(_ id: NodeID) -> Bool {
+        guard let tree, let index = regenerable else { return true }
+        if id == tree.root || index.leadsToRegenerable(id) { return true }
+        var cur = tree.parent(id)
+        while let c = cur {
+            if index.roots.contains(c) { return true }
+            cur = tree.parent(c)
+        }
+        return false
+    }
+
+    private func pruneSelectionToRegenerable() {
+        if let cut = selection.firstIndex(where: { !isVisibleInRegenerableView($0) }) {
+            selection = Array(selection[..<cut])
+        }
     }
 
     // MARK: Search
@@ -804,7 +883,7 @@ final class ScanModel {
     /// Leaves search and shows `id` in the columns.
     func showInColumns(_ id: NodeID) {
         searchText = ""
-        showRegenerable = false
+        if showRegenerable, !isVisibleInRegenerableView(id) { showRegenerable = false }
         reveal(id)
     }
 

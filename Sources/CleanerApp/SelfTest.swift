@@ -272,18 +272,29 @@ import Quartz
             check(false, "results list present")
         }
 
-        // Regenerable filter: lists folders tools recreate, with totals per kind; a result opens in columns.
+        // Regenerable view: the same columns, pruned to regenerable folders and the folders leading
+        // to them; inside a regenerable folder everything shows.
+        if let big = tree.node(atPath: tree.rootPath + "/dirA/big.bin") { model.reveal(big) }
+        await settle()
         model.showRegenerable = true
-        await waitFor { model.searchResult != nil && !model.isSearching }
-        let regenerable = model.searchResult?.matches.map(tree.path) ?? []
-        check(regenerable == [tree.rootPath + "/deep/node_modules"], "Regenerable lists node_modules: \(regenerable)")
+        await waitFor { model.regenerable != nil }
+        await settle()
+        check(model.selection == [tree.root], "turning it on trims a selection that leads elsewhere")
+        check(names(tables()[0]) == ["deep"], "Regenerable keeps only folders leading to it: \(names(tables()[0]))")
         check(model.regenerableOverview.map(\.folder.title) == ["JavaScript packages"], "…with a total per kind")
-        if let nm = model.searchResult?.matches.first {
-            model.showInColumns(nm)
+        if let deep = tree.node(atPath: tree.rootPath + "/deep"),
+           let nm = tree.node(atPath: tree.rootPath + "/deep/node_modules") {
+            model.select(tree.ancestry(deep))
             await settle()
-            check(!model.showRegenerable && model.selectedNode == nm && !tables().isEmpty,
-                  "a regenerable folder opens in the columns")
+            check(tables().count == 2 && names(tables()[1]) == ["node_modules"], "…inside deep: just node_modules")
+            model.select(tree.ancestry(nm))
+            await settle()
+            check(tables().count == 3 && names(tables()[2]) == ["m.js"], "a regenerable folder shows everything inside")
         }
+        model.showRegenerable = false
+        await waitFor { model.regenerable == nil }
+        await settle()
+        check(names(tables()[0]).count > 1, "turning it off shows everything again")
 
         // "What would deleting free?" counts a clone pair once, not twice.
         if let clones = tree.children(tree.root).first(where: { tree.name($0) == "clones" }) {

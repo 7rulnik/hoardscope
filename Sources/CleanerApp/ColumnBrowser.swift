@@ -12,13 +12,16 @@ struct ColumnBrowser: NSViewControllerRepresentable {
     let selection: [NodeID]
     let highlight: Bool
     let sortOrder: SortOrder
+    /// Changes when the regenerable view is switched on, off, or recomputed.
+    let filterRevision: Int
 
     func makeNSViewController(context: Context) -> ColumnBrowserController {
         ColumnBrowserController(model: model)
     }
 
     func updateNSViewController(_ controller: ColumnBrowserController, context: Context) {
-        controller.sync(revision: revision, selection: selection, highlight: highlight, sortOrder: sortOrder)
+        controller.sync(revision: revision, selection: selection, highlight: highlight, sortOrder: sortOrder,
+                        filterRevision: filterRevision)
     }
 
     /// Fill whatever space SwiftUI offers; the Auto Layout fitting size of a scroll view is ~0.
@@ -37,6 +40,7 @@ final class ColumnBrowserController: NSViewController {
     private var columns: [BrowserColumn] = []
     private var revision = -1
     private(set) var sortOrder = SortOrder.size
+    private var filterRevision = -1
     private var laidOutWidth: CGFloat = 0
     private(set) var highlight = true
 
@@ -81,17 +85,19 @@ final class ColumnBrowserController: NSViewController {
     }
 
     /// Brings the columns in line with the model: column *i* lists the *i*-th folder of the selection path.
-    func sync(revision newRevision: Int, selection: [NodeID], highlight newHighlight: Bool, sortOrder newOrder: SortOrder) {
+    func sync(revision newRevision: Int, selection: [NodeID], highlight newHighlight: Bool, sortOrder newOrder: SortOrder,
+              filterRevision newFilter: Int) {
         guard let tree = model.tree else {
             columns.forEach { $0.container.removeFromSuperview() }
             columns = []
             return
         }
         let treeOrHighlightChanged = newRevision != revision || newHighlight != highlight
-        let orderChanged = newOrder != sortOrder
+        let orderChanged = newOrder != sortOrder || newFilter != filterRevision
         revision = newRevision
         highlight = newHighlight
         sortOrder = newOrder
+        filterRevision = newFilter
 
         let folders = selection.filter(tree.isDirectory)  // only the last element can be a file
         let hadColumns = columns.count
@@ -130,7 +136,7 @@ final class ColumnBrowserController: NSViewController {
     /// → / double-click: step into the selected folder.
     func moveRight(from column: BrowserColumn) {
         sync(revision: model.revision, selection: model.selection, highlight: model.highlightLargest,
-             sortOrder: model.sortOrder)
+             sortOrder: model.sortOrder, filterRevision: model.regenerableRevision)
         let next = column.index + 1
         guard next < columns.count, columns[next].rowCount > 0 else { return }
         view.window?.makeFirstResponder(columns[next].tableView)
@@ -160,6 +166,9 @@ final class BrowserColumn: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     private var rowIDs: [NodeID] = []
     /// The row selected in this column, to tell a new selection from a refresh of the same one.
     private var selectedID: NodeID?
+    /// Pruned to regenerable space (the regenerable view is on and this folder isn't inside a
+    /// regenerable folder, where everything counts and is shown).
+    private var pruned: RegenerableIndex?
     private var folderSize: UInt64 = 0
     private var isSyncing = false
     private unowned let controller: ColumnBrowserController
@@ -221,8 +230,9 @@ final class BrowserColumn: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         let otherFolder = folder != self.folder
         self.folder = folder
         self.tree = tree
-        rowIDs = Self.rows(of: folder, in: tree, order: controller.sortOrder)
-        folderSize = tree.size(folder)
+        pruned = Self.pruning(folder, in: tree, model: controller.model)
+        rowIDs = Self.rows(of: folder, in: tree, order: controller.sortOrder, pruned: pruned)
+        folderSize = pruned?.bytes[folder] ?? tree.size(folder)
         isSyncing = true
         tableView.reloadData()
         isSyncing = false
@@ -240,21 +250,37 @@ final class BrowserColumn: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         guard let folder else { return }
         let fresh = tree.children(folder)
         let unchanged: Bool
-        switch controller.sortOrder {
-        case .size: unchanged = fresh.count == rowIDs.count && fresh.elementsEqual(rowIDs)
-        // Name order only changes when entries come or go (a node's name never changes).
-        case .name: unchanged = fresh.count == rowIDs.count && Set(fresh) == Set(rowIDs)
+        if let pruned {
+            unchanged = Self.rows(of: folder, in: tree, order: controller.sortOrder, pruned: pruned) == rowIDs
+        } else {
+            switch controller.sortOrder {
+            case .size: unchanged = fresh.count == rowIDs.count && fresh.elementsEqual(rowIDs)
+            // Name order only changes when entries come or go (a node's name never changes).
+            case .name: unchanged = fresh.count == rowIDs.count && Set(fresh) == Set(rowIDs)
+            }
         }
         guard unchanged else { return show(folder, in: tree) }
-        folderSize = tree.size(folder)
+        folderSize = pruned?.bytes[folder] ?? tree.size(folder)
         tableView.enumerateAvailableRowViews { rowView, row in
             if let cell = rowView.view(atColumn: 0) as? RowView { configure(cell, row: row) }
         }
     }
 
     /// Finder-like name order: case-insensitive, numbers compared by value ("file2" before "file10").
-    static func rows(of folder: NodeID, in tree: FileTree, order: SortOrder) -> [NodeID] {
+    static func rows(of folder: NodeID, in tree: FileTree, order: SortOrder, pruned: RegenerableIndex?) -> [NodeID] {
         let children = tree.children(folder)
+        if let pruned {
+            // Only what leads to regenerable space, ordered by the regenerable bytes it holds.
+            let kept = children.filter(pruned.leadsToRegenerable)
+            switch order {
+            case .size:
+                return kept.enumerated()
+                    .sorted { (pruned.bytes[$0.element] ?? 0, -$0.offset) > (pruned.bytes[$1.element] ?? 0, -$1.offset) }
+                    .map(\.element)
+            case .name:
+                return kept.sorted { tree.name($0).localizedStandardCompare(tree.name($1)) == .orderedAscending }
+            }
+        }
         switch order {
         case .size:
             return Array(children)
@@ -265,10 +291,22 @@ final class BrowserColumn: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         }
     }
 
+    /// The index to prune `folder`'s column with, or nil when the regenerable view is off or the
+    /// folder is inside (or is) a regenerable folder — then all of its contents count.
+    static func pruning(_ folder: NodeID, in tree: FileTree, model: ScanModel) -> RegenerableIndex? {
+        guard let index = model.regenerable else { return nil }
+        var cur: NodeID? = folder
+        while let c = cur {
+            if index.roots.contains(c) { return nil }
+            cur = tree.parent(c)
+        }
+        return index
+    }
+
     private func configure(_ cell: RowView, row: Int) {
         guard let tree, let id = child(at: row) else { return }
         let highlight = controller.highlight
-        cell.configure(tree: tree, id: id, parentSize: folderSize,
+        cell.configure(tree: tree, id: id, parentSize: folderSize, displaySize: pruned?.bytes[id],
                        hotFile: highlight && controller.model.hotFiles.contains(id),
                        hotFolder: highlight && controller.model.hotFolders.contains(id))
     }
@@ -463,8 +501,9 @@ final class RowView: NSTableCellView {
         return image
     }
 
-    func configure(tree: FileTree, id: NodeID, parentSize: UInt64, hotFile: Bool, hotFolder: Bool) {
-        let bytes = tree.size(id)
+    /// `displaySize` overrides the node's size (the regenerable bytes in the pruned view).
+    func configure(tree: FileTree, id: NodeID, parentSize: UInt64, displaySize: UInt64? = nil, hotFile: Bool, hotFolder: Bool) {
+        let bytes = displaySize ?? tree.size(id)
         let isDirectory = tree.isDirectory(id)
         let flags = tree.flags(id)
         name.stringValue = tree.name(id)

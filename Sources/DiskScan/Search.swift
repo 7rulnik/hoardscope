@@ -22,6 +22,23 @@ public struct KnownFolderGroup: Sendable, Hashable {
     public let bytes: UInt64
 }
 
+/// Where the regenerable space is, for showing the tree pruned to it: the top-level regenerable
+/// folders ("roots"), and for each of them and every folder above one, how many regenerable bytes
+/// it holds.
+public struct RegenerableIndex: Sendable {
+    /// Regenerable folders not inside another regenerable folder.
+    public let roots: Set<NodeID>
+    /// Regenerable bytes in every root (its size) and every folder above one (the sum below it).
+    public let bytes: [NodeID: UInt64]
+    /// Per kind of folder, largest total first.
+    public let groups: [KnownFolderGroup]
+    public let totalBytes: UInt64
+    public let duration: Duration
+
+    /// Whether `id` leads to regenerable space (a root, or a folder with one below it).
+    public func leadsToRegenerable(_ id: NodeID) -> Bool { bytes[id] != nil }
+}
+
 extension TreeSnapshot {
     /// Searches names for `query`. Runs on any thread: a snapshot is immutable.
     ///
@@ -34,12 +51,57 @@ extension TreeSnapshot {
         let started = ContinuousClock.now
         let needle = query.precomposedStringWithCanonicalMapping.lowercased()
         guard !needle.isEmpty || regenerableOnly else { return nil }
+        let view = readOnlyTree()
+        guard let matched = match(needle: needle, regenerableOnly: regenerableOnly, group: group, view: view,
+                                  isCancelled: isCancelled) else { return nil }
+        let (roots, nested) = topLevel(matched)
+
+        var top = TopK(limit: limit)
+        var bytes: UInt64 = 0
+        for i in roots {
+            bytes &+= nodes[Int(i)].allocSize
+            top.offer(i, size: nodes[Int(i)].allocSize)
+        }
+        return SearchResult(query: query, matches: top.sortedDescending().map(NodeID.init), totalMatches: roots.count,
+                            nestedMatches: nested, totalBytes: bytes, duration: ContinuousClock.now - started,
+                            groups: regenerableOnly ? groups(of: roots, view: view) : [])
+    }
+
+    /// All top-level regenerable folders (optionally one `group`) and the regenerable bytes of every
+    /// folder above them — what a tree view pruned to regenerable space needs.
+    public func regenerableIndex(group: KnownFolder? = nil) -> RegenerableIndex {
+        let started = ContinuousClock.now
+        let view = readOnlyTree()
+        let matched = match(needle: "", regenerableOnly: true, group: group, view: view, isCancelled: { false }) ?? []
+        let (roots, _) = topLevel(matched)
+        var bytes: [NodeID: UInt64] = [:]
+        var total: UInt64 = 0
+        for root in roots {
+            let size = nodes[Int(root)].allocSize
+            total &+= size
+            var cur = root
+            while cur >= 0 {
+                bytes[NodeID(cur), default: 0] &+= size
+                cur = nodes[Int(cur)].parent
+            }
+        }
+        return RegenerableIndex(roots: Set(roots.map(NodeID.init)), bytes: bytes, groups: groups(of: roots, view: view),
+                                totalBytes: total, duration: ContinuousClock.now - started)
+    }
+
+    // MARK: - Shared passes
+
+    /// Classification reads names, children and siblings: a read-only tree over the same tables.
+    private func readOnlyTree() -> FileTree {
+        FileTree(rootPath: rootPath, nodes: nodes, names: names, order: order, stats: stats)
+    }
+
+    /// One flag per node: does it match? Runs on all cores.
+    private func match(needle: String, regenerableOnly: Bool, group: KnownFolder?, view: FileTree,
+                       isCancelled: @escaping @Sendable () -> Bool) -> [Bool]? {
         let needleBytes = Array(needle.utf8)
-        // Classification reads names, children and siblings: a read-only tree over the same tables.
-        let view = FileTree(rootPath: rootPath, nodes: nodes, names: names, order: order, stats: stats)
         let count = nodes.count
         var matched = [Bool](repeating: false, count: count)
-
         let chunkSize = 32 * 1024
         let chunks = (count + chunkSize - 1) / chunkSize
         nodes.withUnsafeBufferPointer { nodes in
@@ -65,45 +127,34 @@ extension TreeSnapshot {
                 }
             }
         }
-        if isCancelled() { return nil }
+        return isCancelled() ? nil : matched
+    }
 
-        var top = TopK(limit: limit)
-        var total = 0, nested = 0
-        var bytes: UInt64 = 0
-        for i in 1 ..< max(1, count) where matched[i] {
+    /// Matches not inside another match, and how many were inside one.
+    private func topLevel(_ matched: [Bool]) -> (roots: [Int32], nested: Int) {
+        var roots: [Int32] = []
+        var nested = 0
+        for i in 1 ..< max(1, matched.count) where matched[i] {
             var p = Int(nodes[i].parent)
             var isNested = false
             while p > 0 {
                 if matched[p] { isNested = true; break }
                 p = Int(nodes[p].parent)
             }
-            if isNested {
-                nested += 1
-                continue
-            }
-            total += 1
-            bytes &+= nodes[i].allocSize
-            top.offer(Int32(i), size: nodes[i].allocSize)
+            if isNested { nested += 1 } else { roots.append(Int32(i)) }
         }
+        return (roots, nested)
+    }
+
+    private func groups(of roots: [Int32], view: FileTree) -> [KnownFolderGroup] {
         var groups: [KnownFolder: (count: Int, bytes: UInt64)] = [:]
-        if regenerableOnly {
-            for i in 1 ..< max(1, count) where matched[i] {
-                var p = Int(nodes[i].parent)
-                var isNested = false
-                while p > 0 {
-                    if matched[p] { isNested = true; break }
-                    p = Int(nodes[p].parent)
-                }
-                guard !isNested, let known = view.knownFolder(NodeID(Int32(i))) else { continue }
-                groups[known, default: (0, 0)].count += 1
-                groups[known, default: (0, 0)].bytes &+= nodes[i].allocSize
-            }
+        for i in roots {
+            guard let known = view.knownFolder(NodeID(i)) else { continue }
+            groups[known, default: (0, 0)].count += 1
+            groups[known, default: (0, 0)].bytes &+= nodes[Int(i)].allocSize
         }
-        let groupList = groups.map { KnownFolderGroup(folder: $0.key, count: $0.value.count, bytes: $0.value.bytes) }
+        return groups.map { KnownFolderGroup(folder: $0.key, count: $0.value.count, bytes: $0.value.bytes) }
             .sorted { $0.bytes > $1.bytes }
-        return SearchResult(query: query, matches: top.sortedDescending().map(NodeID.init), totalMatches: total,
-                            nestedMatches: nested, totalBytes: bytes, duration: ContinuousClock.now - started,
-                            groups: groupList)
     }
 
     /// `needleBytes` is the lowercased, precomposed query as UTF-8.

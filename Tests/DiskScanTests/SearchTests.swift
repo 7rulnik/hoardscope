@@ -78,6 +78,35 @@ import Testing
         #expect(snap.search("", regenerableOnly: false) == nil)
     }
 
+    @Test func regenerableIndexSumsBytesIntoEveryFolderAbove() throws {
+        let fx = try Fixture()
+        try fx.dir("work/web/node_modules/a/node_modules")
+        try fx.file("work/web/node_modules/a/node_modules/x.js", bytes: 200_000)
+        try fx.file("work/web/src.js", bytes: 70_000)  // not regenerable
+        try fx.dir("work/rs/target")
+        try fx.file("work/rs/Cargo.toml", bytes: 100)
+        try fx.file("work/rs/target/app", bytes: 400_000)
+        try fx.dir("photos")
+        try fx.file("photos/big.jpg", bytes: 900_000)
+        let tree = try Scanner.scan(fx.root)
+        let index = tree.snapshot().regenerableIndex()
+        func node(_ p: String) throws -> NodeID { try #require(tree.node(at: p)) }
+
+        let nm = try node("work/web/node_modules"), target = try node("work/rs/target")
+        #expect(index.roots == [nm, target])
+        #expect(index.bytes[nm] == tree.size(nm))
+        #expect(index.bytes[try node("work/web")] == tree.size(nm))         // src.js not counted
+        #expect(index.bytes[try node("work")] == tree.size(nm) + tree.size(target))
+        #expect(index.bytes[tree.root] == index.totalBytes)
+        #expect(!index.leadsToRegenerable(try node("photos")))
+        #expect(!index.leadsToRegenerable(try node("work/web/node_modules/a")))  // inside a root, not above one
+        #expect(index.groups.count == 2)
+
+        let rustOnly = tree.snapshot().regenerableIndex(group: index.groups.first { $0.folder.ecosystem == .rust }?.folder)
+        #expect(rustOnly.roots == [target])
+        #expect(!rustOnly.leadsToRegenerable(try node("work/web")))
+    }
+
     @Test func removedNodesAreNotFoundAndLimitIsRespected() throws {
         let fx = try Fixture()
         for i in 0 ..< 30 { try fx.file("log-\(i).txt", bytes: 1_000 * (i + 1)) }
