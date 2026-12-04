@@ -1,10 +1,11 @@
 import AppKit
+import Quartz
 import SwiftUI
 
 @main
 struct CleanerApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
-    @State private var model = ScanModel()
+    private var model: ScanModel { appDelegate.model }
 
     var body: some Scene {
         Window("Cleaner", id: "main") {
@@ -21,6 +22,14 @@ struct CleanerApp: App {
                     .keyboardShortcut("r")
                     .disabled(model.target == nil || model.phase == .scanning)
             }
+            CommandGroup(replacing: .undoRedo) {
+                Button(model.undoTitle) { model.undo() }
+                    .keyboardShortcut("z")
+                    .disabled(!model.canUndo)
+                Button(model.redoTitle) { model.redo() }
+                    .keyboardShortcut("z", modifiers: [.command, .shift])
+                    .disabled(!model.canRedo)
+            }
             CommandGroup(after: .pasteboard) {
                 Divider()
                 Button("Move to Trash") { model.moveSelectionToTrash() }
@@ -28,6 +37,9 @@ struct CleanerApp: App {
                     .disabled(model.selectedNode == nil)
             }
             CommandMenu("Go") {
+                Button("Quick Look") { model.toggleQuickLook() }
+                    .keyboardShortcut("y")
+                    .disabled(model.selectedNode == nil)
                 Button("Open") { model.selectedNode.map(model.open) }
                     .keyboardShortcut(.downArrow, modifiers: .command)
                     .disabled(model.selectedNode == nil)
@@ -42,7 +54,11 @@ struct CleanerApp: App {
     }
 }
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate, @preconcurrency QLPreviewPanelDataSource,
+    @preconcurrency QLPreviewPanelDelegate {
+    let model = ScanModel()
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Needed when launched as a bare executable (`swift run Cleaner`) instead of an .app bundle.
         NSApp.setActivationPolicy(.regular)
@@ -50,6 +66,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+
+    // MARK: Quick Look — the app delegate is at the end of every responder chain, so the panel
+    // finds its controller here wherever focus is.
+
+    override func acceptsPreviewPanelControl(_ panel: QLPreviewPanel!) -> Bool { true }
+
+    // These come from an NSObject category, so Swift sees them as nonisolated; AppKit calls them on main.
+    override func beginPreviewPanelControl(_ panel: QLPreviewPanel!) {
+        MainActor.assumeIsolated {
+            panel.dataSource = self
+            panel.delegate = self
+        }
+    }
+
+    override func endPreviewPanelControl(_ panel: QLPreviewPanel!) {
+        MainActor.assumeIsolated {
+            panel.dataSource = nil
+            panel.delegate = nil
+        }
+    }
+
+    func numberOfPreviewItems(in panel: QLPreviewPanel!) -> Int { model.quickLookURL == nil ? 0 : 1 }
+
+    func previewPanel(_ panel: QLPreviewPanel!, previewItemAt index: Int) -> (any QLPreviewItem)! {
+        model.quickLookURL as NSURL?
+    }
+
+    /// Arrow keys pressed while the panel is in front move the selection in the columns, like Finder.
+    func previewPanel(_ panel: QLPreviewPanel!, handle event: NSEvent!) -> Bool {
+        guard event.type == .keyDown, [123, 124, 125, 126].contains(event.keyCode),
+              let table = NSApp.windows.first(where: { $0 !== panel && $0.isVisible })?.firstResponder as? NSTableView
+        else { return false }
+        table.keyDown(with: event)
+        return true
+    }
 }
 
 /// Command-line options:

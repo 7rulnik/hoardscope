@@ -179,6 +179,7 @@ final class BrowserColumn: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         tableView.menu?.delegate = self
         tableView.onLeft = { [unowned self] in controller.moveLeft(from: self) }
         tableView.onRight = { [unowned self] in controller.moveRight(from: self) }
+        tableView.onSpace = { [unowned controller] in controller.model.toggleQuickLook() }
 
         let scroll = ColumnScrollView()
         scroll.documentView = tableView
@@ -298,11 +299,13 @@ final class FlippedView: NSView {
 final class ColumnTableView: NSTableView {
     var onLeft: (() -> Void)?
     var onRight: (() -> Void)?
+    var onSpace: (() -> Void)?
 
     override func keyDown(with event: NSEvent) {
         switch event.keyCode {
         case 123: onLeft?()   // ←
         case 124: onRight?()  // →
+        case 49 where event.modifierFlags.isDisjoint(with: [.command, .control, .option]): onSpace?()  // Space
         default: super.keyDown(with: event)
         }
     }

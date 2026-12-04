@@ -222,7 +222,8 @@ public enum Scanner {
 
         let order = sortChildren(nodes)
         timing(&stats)
-        return FileTree(rootPath: state.rootPath, nodes: nodes, names: names, order: order, stats: stats)
+        return FileTree(rootPath: state.rootPath, nodes: nodes, names: names, order: order, stats: stats,
+                        hardLinkIDs: state.seenHardLinks)
     }
 
     /// Builds the per-directory "largest first" ordering, sorting directories in parallel.

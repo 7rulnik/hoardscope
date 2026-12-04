@@ -1,5 +1,6 @@
 import AppKit
 import DiskScan
+import Quartz
 
 /// End-to-end check of the column browser and Move to Trash against a throwaway folder,
 /// using the real window, table views and key events. Run with `Cleaner --self-test`.
@@ -11,6 +12,9 @@ import DiskScan
             if !ok { failures += 1 }
         }
         func settle() async { try? await Task.sleep(for: .milliseconds(250)) }
+        func waitFor(_ condition: () -> Bool) async {
+            for _ in 0 ..< 40 where !condition() { try? await Task.sleep(for: .milliseconds(100)) }
+        }
 
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent("cleaner-selftest-\(UUID().uuidString)")
@@ -54,7 +58,14 @@ import DiskScan
             (0 ..< t.numberOfRows).compactMap { (t.view(atColumn: 0, row: $0, makeIfNecessary: true) as? NSTableCellView)?.textField?.stringValue }
         }
         func key(_ code: UInt16, to table: NSTableView) {
-            let chars = String(UnicodeScalar(code == 124 ? 0xF703 : 0xF702)!)
+            let scalar: UInt32 = switch code {
+            case 123: 0xF702
+            case 124: 0xF703
+            case 125: 0xF701
+            case 126: 0xF700
+            default: 0x20
+            }
+            let chars = String(UnicodeScalar(scalar)!)
             let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
                                          windowNumber: table.window?.windowNumber ?? 0, context: nil,
                                          characters: chars, charactersIgnoringModifiers: chars,
@@ -81,6 +92,25 @@ import DiskScan
         check(selectedNames() == ["dirA"], "← goes back, keeping dirA selected")
         check(tables()[0].window?.firstResponder === tables()[0], "← moves focus back")
 
+        // Quick Look shows the selected file and follows the selection; Space toggles it.
+        tables()[1].selectRowIndexes([0], byExtendingSelection: false)  // big.bin
+        await settle()
+        model.toggleQuickLook()
+        await settle()
+        let panel = QLPreviewPanel.shared()!
+        func previewing() -> String? { (panel.currentPreviewItem as? NSURL)?.lastPathComponent }
+        check(panel.isVisible && previewing() == "big.bin", "Quick Look opens on the selection (\(previewing() ?? "nothing"))")
+        key(125, to: tables()[1])  // ↓
+        await waitFor { previewing() == "small.bin" }
+        check(previewing() == "small.bin", "Quick Look follows ↓ to small.bin")
+        key(49, to: tables()[1])  // Space
+        await settle()
+        check(!panel.isVisible, "Space closes Quick Look")
+        tables()[0].window?.makeKeyAndOrderFront(nil)
+        tables()[0].selectRowIndexes([0], byExtendingSelection: false)
+        model.select(Array(model.selection.prefix(2)))  // back to just dirA selected
+        await settle()
+
         let dirA = tree.children(tree.root)[0]
         let before = tree.size(dirA)
         guard let small = tree.children(dirA).first(where: { tree.name($0) == "small.bin" }) else {
@@ -93,6 +123,23 @@ import DiskScan
         check(model.lastTrashed.count == 1 && fm.fileExists(atPath: model.lastTrashed[0].path), "…and sits in the Trash")
         check(tree.size(dirA) < before && tree.itemCount(dirA) == 1, "dirA size and count updated without rescan")
         check(names(tables()[1]) == ["big.bin"], "column shows the change")
+
+        // Undo puts it back — on disk, in the tree, selected — and Redo trashes it again.
+        let smallPath = root.appendingPathComponent("dirA/small.bin").path
+        check(model.canUndo && model.undoTitle == "Undo Move to Trash", "menu offers \"\(model.undoTitle)\"")
+        model.undo()
+        await waitFor { names(tables().count > 1 ? tables()[1] : tables()[0]).contains("small.bin") }
+        check(fm.fileExists(atPath: smallPath), "Undo moves small.bin back from the Trash")
+        check(tables().count > 1 && names(tables()[1]) == ["big.bin", "small.bin"], "…and it is back in its column")
+        check(tree.size(dirA) == before && tree.itemCount(dirA) == 2, "dirA size restored")
+        check(selectedNames() == ["dirA", "small.bin"], "restored item is selected: \(selectedNames())")
+        check(model.canRedo && model.redoTitle == "Redo Move to Trash", "menu offers \"\(model.redoTitle)\"")
+        model.redo()
+        trashed += model.lastTrashed
+        await waitFor { tables().count > 1 && names(tables()[1]) == ["big.bin"] }
+        check(!fm.fileExists(atPath: smallPath), "Redo trashes it again")
+        check(tables().count > 1 && names(tables()[1]) == ["big.bin"], "column updated after Redo")
+        check(model.canUndo, "and it can be undone again")
 
         tables()[0].selectRowIndexes([1], byExtendingSelection: false)  // dirB
         await settle()

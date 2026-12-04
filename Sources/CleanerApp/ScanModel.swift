@@ -1,6 +1,7 @@
 import AppKit
 import DiskScan
 import Observation
+import Quartz
 
 /// Something the user can scan: a volume, the home folder, or a chosen folder.
 struct ScanTarget: Identifiable, Hashable {
@@ -92,7 +93,13 @@ final class ScanModel {
     private var scanTask: Task<Void, Never>?
 
     /// The path selected through the columns: `[root, child, grandchild, …]`.
-    private(set) var selection: [NodeID] = []
+    private(set) var selection: [NodeID] = [] {
+        didSet {
+            if selection != oldValue, QLPreviewPanel.sharedPreviewPanelExists(), QLPreviewPanel.shared().isVisible {
+                QLPreviewPanel.shared().reloadData()
+            }
+        }
+    }
     /// Folder whose largest files the inspector lists; follows column navigation.
     private(set) var largestScope: NodeID?
     private(set) var largestFiles: [NodeID] = []
@@ -103,8 +110,19 @@ final class ScanModel {
 
     private(set) var hasFullDiskAccess = Privacy.hasFullDiskAccess
     var errorMessage: String?
-    /// Where the most recent Move to Trash put things (for a future Undo, and the self-test cleanup).
+    /// Where the most recent Move to Trash put things (used by the self-test cleanup).
     private(set) var lastTrashed: [URL] = []
+
+    let undoManager = UndoManager()
+    /// Bumped when the undo stack changes, so menu items re-read `canUndo` / titles.
+    private var undoRevision = 0
+
+    /// Directories waiting to be re-read from disk (value: deep), processed by `drainRefreshes`.
+    private var pendingRefresh: [NodeID: Bool] = [:]
+    private var refreshTask: Task<Void, Never>?
+    private(set) var isRefreshing = false
+    /// Select this item once a refresh brings it (back) into the tree — e.g. after Undo.
+    private var pendingReveal: (parent: NodeID, name: String)?
 
     var selectedNode: NodeID? { selection.count > 1 ? selection.last : nil }
 
@@ -114,6 +132,10 @@ final class ScanModel {
         cancelScan()
         self.target = target
         tree = nil
+        pendingRefresh = [:]
+        pendingReveal = nil
+        undoManager.removeAllActions()
+        undoChanged()
         selection = []
         largestScope = nil
         largestFiles = []
@@ -213,26 +235,166 @@ final class ScanModel {
 
     // MARK: Actions
 
+    private struct TrashRecord {
+        let parent: NodeID
+        let name: String
+        let original: URL
+        let trashed: URL
+    }
+
     func moveToTrash(_ ids: [NodeID]) {
         guard let tree else { return }
         var failures: [String] = []
+        var records: [TrashRecord] = []
         lastTrashed = []
         for id in ids where id != tree.root && !tree.isRemoved(id) {
             let url = URL(fileURLWithPath: tree.path(id))
             do {
                 var trashed: NSURL?
                 try FileManager.default.trashItem(at: url, resultingItemURL: &trashed)
-                if let trashed { lastTrashed.append(trashed as URL) }
+                if let trashed, let parent = tree.parent(id) {
+                    lastTrashed.append(trashed as URL)
+                    records.append(TrashRecord(parent: parent, name: tree.name(id), original: url, trashed: trashed as URL))
+                }
                 tree.remove(id)
             } catch {
                 failures.append("\(url.lastPathComponent): \(error.localizedDescription)")
             }
         }
+        treeChanged()
+        if !records.isEmpty {
+            undoManager.registerUndo(withTarget: self) { model in
+                MainActor.assumeIsolated { model.putBack(records) }
+            }
+            undoManager.setActionName(Self.trashActionName(records.count))
+            undoChanged()
+        }
+        if !failures.isEmpty { errorMessage = failures.joined(separator: "\n") }
+    }
+
+    private static func trashActionName(_ count: Int) -> String {
+        count == 1 ? "Move to Trash" : "Move \(count) Items to Trash"
+    }
+
+    /// Undo of Move to Trash: move the items back, then let a refresh of their folders pick them up.
+    private func putBack(_ records: [TrashRecord]) {
+        var restored: [TrashRecord] = []
+        var failures: [String] = []
+        for record in records.reversed() {
+            do {
+                try FileManager.default.moveItem(at: record.trashed, to: record.original)
+                restored.append(record)
+            } catch {
+                failures.append("\(record.name): \(error.localizedDescription)")
+            }
+        }
+        if !restored.isEmpty {
+            undoManager.registerUndo(withTarget: self) { model in
+                MainActor.assumeIsolated { model.trashAgain(restored) }
+            }
+            undoManager.setActionName(Self.trashActionName(restored.count))
+            if restored.count == 1 { pendingReveal = (restored[0].parent, restored[0].name) }
+            scheduleRefresh(restored.map(\.parent))
+        }
+        undoChanged()
+        if !failures.isEmpty { errorMessage = "Couldn’t put back:\n" + failures.joined(separator: "\n") }
+    }
+
+    /// Redo of Move to Trash. Works from the paths, so it doesn't matter whether the refresh that
+    /// re-added the items has finished yet.
+    private func trashAgain(_ records: [TrashRecord]) {
+        var again: [TrashRecord] = []
+        lastTrashed = []
+        for record in records {
+            var trashed: NSURL?
+            if (try? FileManager.default.trashItem(at: record.original, resultingItemURL: &trashed)) != nil,
+               let trashed {
+                lastTrashed.append(trashed as URL)
+                again.append(TrashRecord(parent: record.parent, name: record.name, original: record.original,
+                                         trashed: trashed as URL))
+            }
+        }
+        if !again.isEmpty {
+            undoManager.registerUndo(withTarget: self) { model in
+                MainActor.assumeIsolated { model.putBack(again) }
+            }
+            undoManager.setActionName(Self.trashActionName(again.count))
+        }
+        scheduleRefresh(records.map(\.parent))
+        undoChanged()
+    }
+
+    var canUndo: Bool { _ = undoRevision; return undoManager.canUndo }
+    var canRedo: Bool { _ = undoRevision; return undoManager.canRedo }
+    var undoTitle: String { _ = undoRevision; return undoManager.undoMenuItemTitle }
+    var redoTitle: String { _ = undoRevision; return undoManager.redoMenuItemTitle }
+    func undo() { if undoManager.canUndo { undoManager.undo(); undoChanged() } }
+    func redo() { if undoManager.canRedo { undoManager.redo(); undoChanged() } }
+    private func undoChanged() { undoRevision += 1 }
+
+    // MARK: Refreshing from disk
+
+    /// Re-reads these directories off the main thread and applies the result, keeping everything
+    /// that didn't change. Requests made while one batch runs are merged into the next.
+    func scheduleRefresh(_ dirs: [NodeID], deep: Bool = false) {
+        for d in dirs { pendingRefresh[d] = (pendingRefresh[d] ?? false) || deep }
+        guard refreshTask == nil else { return }
+        refreshTask = Task {
+            await drainRefreshes()
+            refreshTask = nil
+        }
+    }
+
+    private func drainRefreshes() async {
+        defer { isRefreshing = false }
+        while let tree, !pendingRefresh.isEmpty {
+            isRefreshing = true
+            let batch = pendingRefresh
+            pendingRefresh = [:]
+            // Parents first: a parent's refresh may already drop a child that is also queued.
+            let requests = batch
+                .filter { !tree.isRemoved($0.key) }
+                .map { tree.refreshRequest(for: $0.key, deep: $0.value) }
+                .sorted { $0.path.count < $1.path.count }
+            let plans = await Task.detached(priority: .utility) { requests.map { $0.prepare() } }.value
+            guard self.tree === tree else { return }  // a new scan replaced the tree meanwhile
+            for plan in plans {
+                if case .needsFollowUp(let more) = tree.apply(plan) {
+                    for m in more { pendingRefresh[m] = true }
+                }
+            }
+            treeChanged()
+        }
+    }
+
+    /// After any in-place change: drop selection entries that no longer exist, update derived lists.
+    private func treeChanged() {
+        guard let tree else { return }
         if let cut = selection.firstIndex(where: tree.isRemoved) { selection = Array(selection[..<cut]) }
-        if let scope = largestScope, tree.isRemoved(scope) { largestScope = selection.last(where: tree.isDirectory) }
+        if let scope = largestScope, tree.isRemoved(scope) {
+            largestScope = selection.last(where: tree.isDirectory) ?? tree.root
+        }
+        if let (parent, name) = pendingReveal, !tree.isRemoved(parent),
+           let restored = tree.children(parent).first(where: { tree.name($0) == name }) {
+            pendingReveal = nil
+            selection = tree.ancestry(restored)
+        }
         revision += 1
         refreshDerived()
-        if !failures.isEmpty { errorMessage = failures.joined(separator: "\n") }
+    }
+
+    // MARK: Quick Look
+
+    /// What Quick Look shows: the selected item.
+    var quickLookURL: URL? {
+        guard let tree, let id = selectedNode else { return nil }
+        return URL(fileURLWithPath: tree.path(id))
+    }
+
+    func toggleQuickLook() {
+        let panel = QLPreviewPanel.shared()!
+        if QLPreviewPanel.sharedPreviewPanelExists(), panel.isVisible { panel.orderOut(nil) }
+        else { panel.makeKeyAndOrderFront(nil) }
     }
 
     func moveSelectionToTrash() {

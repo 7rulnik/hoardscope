@@ -68,24 +68,33 @@ public struct ScanStats: Sendable {
 
 /// The result of a scan: an in-memory tree that can be navigated without touching the disk.
 ///
-/// Reads are safe from any thread. `remove(_:)` mutates in place and must not run concurrently with
-/// anything else — in the app all access after the scan happens on the main actor.
+/// Reads are safe from any thread. Mutations (`remove`, `apply`) change it in place and must not run
+/// concurrently with anything else — in the app all access after the scan happens on the main actor.
+///
+/// Node IDs never change: mutations only append nodes and flag old ones `.removed`, so IDs held by
+/// the UI stay valid (removed ones can be checked with `isRemoved`).
 public final class FileTree: @unchecked Sendable {
     public let rootPath: String
-    public let stats: ScanStats
+    public internal(set) var stats: ScanStats
 
-    private(set) var nodes: ContiguousArray<RawNode>
-    let names: ContiguousArray<UInt8>
-    /// Permutation of node indices; each directory's slice is sorted by allocated size, descending.
-    private(set) var order: ContiguousArray<Int32>
+    var nodes: ContiguousArray<RawNode>
+    var names: ContiguousArray<UInt8>
+    /// Index permutation; each directory's live children are `order[childStart ..< childStart + childCount]`,
+    /// sorted by allocated size, descending. Mutations may leave unused stretches behind.
+    var order: ContiguousArray<Int32>
+    /// Inodes of multiply-linked files already counted, so refreshes keep counting each file once.
+    /// Files that had a single link at scan time are not in here: a first extra link created later
+    /// is counted twice until the next full scan.
+    var hardLinkIDs: Set<UInt64>
 
     init(rootPath: String, nodes: ContiguousArray<RawNode>, names: ContiguousArray<UInt8>,
-         order: ContiguousArray<Int32>, stats: ScanStats) {
+         order: ContiguousArray<Int32>, stats: ScanStats, hardLinkIDs: Set<UInt64> = []) {
         self.rootPath = rootPath
         self.nodes = nodes
         self.names = names
         self.order = order
         self.stats = stats
+        self.hardLinkIDs = hardLinkIDs
     }
 
     public var root: NodeID { NodeID(0) }
@@ -189,13 +198,7 @@ public final class FileTree: @unchecked Sendable {
         guard id != root, !isRemoved(id), let parentID = parent(id) else { return }
         let gone = nodes[id.index]
 
-        // Flag the whole subtree, so linear passes (largestFiles over the root) skip it.
-        var stack = [id.rawValue]
-        while let cur = stack.popLast() {
-            nodes[Int(cur)].flags.insert(.removed)
-            let n = nodes[Int(cur)]
-            stack.append(contentsOf: order[Int(n.childStart) ..< Int(n.childStart + n.childCount)])
-        }
+        markRemoved(id.rawValue)
 
         // Detach: close the gap in the parent's ordered slice and shrink it.
         let p = parentID.index
@@ -219,12 +222,32 @@ public final class FileTree: @unchecked Sendable {
                 nodes[c].largestFile = largestAmongChildren(of: c)
             }
             let up = nodes[c].parent
-            if up >= 0 { sinkAfterShrinking(cur, in: Int(up)) }
+            if up >= 0 { reposition(cur, in: Int(up)) }
             cur = up
         }
     }
 
-    private func largestAmongChildren(of dir: Int) -> Int32 {
+    /// Flags a node and its live subtree removed, so linear passes (largestFiles over the root) skip it.
+    func markRemoved(_ id: Int32) {
+        var stack = [id]
+        while let cur = stack.popLast() {
+            nodes[Int(cur)].flags.insert(.removed)
+            let n = nodes[Int(cur)]
+            stack.append(contentsOf: order[Int(n.childStart) ..< Int(n.childStart + n.childCount)])
+        }
+    }
+
+    func liveChildren(of dir: Int) -> ArraySlice<Int32> {
+        let start = Int(nodes[dir].childStart)
+        return order[start ..< start + Int(nodes[dir].childCount)]
+    }
+
+    func nameBytes(_ index: Int) -> ArraySlice<UInt8> {
+        let n = nodes[index]
+        return names[Int(n.nameOffset) ..< Int(n.nameOffset) + Int(n.nameLength)]
+    }
+
+    func largestAmongChildren(of dir: Int) -> Int32 {
         var best: Int32 = -1
         let start = Int(nodes[dir].childStart)
         for k in start ..< start + Int(nodes[dir].childCount) {
@@ -236,15 +259,21 @@ public final class FileTree: @unchecked Sendable {
         return best
     }
 
-    /// `child` got smaller: move it right within its parent's slice until the order holds again.
-    private func sinkAfterShrinking(_ child: Int32, in parent: Int) {
+    /// Sort order of children: larger first, ties by index.
+    func sortsBefore(_ a: Int32, _ b: Int32) -> Bool {
+        let sa = nodes[Int(a)].allocSize, sb = nodes[Int(b)].allocSize
+        return sa != sb ? sa > sb : a < b
+    }
+
+    /// `child`'s size changed: move it within its parent's slice until the order holds again.
+    func reposition(_ child: Int32, in parent: Int) {
         let start = Int(nodes[parent].childStart), end = start + Int(nodes[parent].childCount)
         guard var pos = order[start ..< end].firstIndex(of: child) else { return }
-        func before(_ a: Int32, _ b: Int32) -> Bool {
-            let sa = nodes[Int(a)].allocSize, sb = nodes[Int(b)].allocSize
-            return sa != sb ? sa > sb : a < b
+        while pos > start, sortsBefore(child, order[pos - 1]) {
+            order.swapAt(pos, pos - 1)
+            pos -= 1
         }
-        while pos + 1 < end, before(order[pos + 1], child) {
+        while pos + 1 < end, sortsBefore(order[pos + 1], child) {
             order.swapAt(pos, pos + 1)
             pos += 1
         }
