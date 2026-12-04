@@ -99,6 +99,8 @@ import Quartz
         func selectedNames() -> [String] { model.selection.dropFirst().map(tree.name) }
 
         check(tables().count == 1, "one column after scan")
+        check(tables()[0].window?.titlebarSeparatorStyle == NSTitlebarSeparatorStyle.none,
+              "no title-bar separator (AppKit draws it through the toolbar)")
         check(names(tables()[0]) == ["dirA", "dirB", "many", "top.bin", "clones", "deep"], "root column sorted by size: \(names(tables()[0]))")
 
         tables()[0].selectRowIndexes([0], byExtendingSelection: false)

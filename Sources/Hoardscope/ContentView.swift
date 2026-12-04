@@ -8,6 +8,7 @@ struct ContentView: View {
 
     var body: some View {
         content
+            .background(HideTitlebarSeparator())
             .navigationTitle(model.target?.name ?? "Hoardscope")
             .navigationSubtitle(subtitle)
             .toolbar { toolbar }
@@ -147,6 +148,22 @@ struct ContentView: View {
             Button { showLargest.toggle() } label: { Label("Largest Files", systemImage: "sidebar.right") }
                 .help("Show or hide the largest files")
                 .disabled(model.phase != .ready)
+        }
+    }
+}
+
+/// Turns off the window's title-bar separator. AppKit lays it out 28 pt from the top, the height of
+/// a title bar without a toolbar, so it draws a hairline straight through the toolbar's controls
+/// (traffic lights, title, search field), whatever the separator or toolbar style. The toolbar has
+/// its own background, so the window doesn't need the separator.
+private struct HideTitlebarSeparator: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView { WindowHook() }
+    func updateNSView(_ nsView: NSView, context: Context) {}
+
+    final class WindowHook: NSView {
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            window?.titlebarSeparatorStyle = .none
         }
     }
 }
