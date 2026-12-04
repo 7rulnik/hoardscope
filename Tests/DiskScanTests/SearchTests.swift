@@ -53,8 +53,10 @@ import Testing
         try fx.dir("web/node_modules/a/node_modules")
         try fx.file("web/node_modules/a/node_modules/x.js", bytes: 200_000)
         try fx.file("web/package.json", bytes: 100)
+        try fx.file("web/node_modules/a/package.json", bytes: 100)  // every npm package has one
         try fx.dir("api/node_modules")
         try fx.file("api/node_modules/y.js", bytes: 50_000)
+        try fx.file("api/package.json", bytes: 100)
         try fx.dir("rs/target/debug")
         try fx.file("rs/Cargo.toml", bytes: 100)
         try fx.file("rs/target/debug/app", bytes: 400_000)
@@ -83,6 +85,7 @@ import Testing
         try fx.dir("work/web/node_modules/a/node_modules")
         try fx.file("work/web/node_modules/a/node_modules/x.js", bytes: 200_000)
         try fx.file("work/web/src.js", bytes: 70_000)  // not regenerable
+        try fx.file("work/web/package.json", bytes: 100)
         try fx.dir("work/rs/target")
         try fx.file("work/rs/Cargo.toml", bytes: 100)
         try fx.file("work/rs/target/app", bytes: 400_000)

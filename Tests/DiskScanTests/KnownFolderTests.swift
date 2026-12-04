@@ -15,7 +15,8 @@ import Testing
                     "Library/Developer/Xcode/DerivedData", "Library/Caches/com.example", "tagged", ".Trash",
                     "home/.yarn/cache", "go/pkg/mod"]
         for d in dirs { try fx.dir(d) }
-        for f in ["rusty/Cargo.toml", "tool/target/.rustc_info.json", "pkg/Package.swift", "ios/Podfile",
+        for f in ["web/package.json", "web/node_modules/left-pad/package.json",
+                  "rusty/Cargo.toml", "tool/target/.rustc_info.json", "pkg/Package.swift", "ios/Podfile",
                   "py/.venv/pyvenv.cfg", "app/build.gradle.kts", "ex/mix.exs", "lib/thing.csproj",
                   "tagged/CACHEDIR.TAG", "web/node_modules/left-pad/index.js"] {
             try fx.file(f, bytes: 100)
@@ -44,6 +45,30 @@ import Testing
         #expect(try kind(tree, ".Trash")?.kind == .trash)
         #expect(try kind(tree, "home/.yarn/cache") == .yarnCache)
         #expect(try kind(tree, "go/pkg/mod") == .goModules)
+    }
+
+    @Test func installedSoftwareIsNeverRegenerable() throws {
+        let fx = try Fixture()
+        let looksRegenerable = [
+            "Foo.app/Contents/Resources/app/node_modules",              // Electron app
+            "Lib.framework/Versions/A/Resources/__pycache__",
+            "home/.vscode/extensions/ms-python/node_modules",           // editor extension
+            "home/.cursor/extensions/some.ext/node_modules",
+            "global/lib/node_modules",                                  // global npm installs
+            "Tool.bundle/Contents/Resources/.venv",
+        ]
+        for d in looksRegenerable { try fx.dir(d) }
+        for f in ["Foo.app/Contents/Resources/app/package.json", "home/.vscode/extensions/ms-python/package.json",
+                  "home/.cursor/extensions/some.ext/package.json", "Tool.bundle/Contents/Resources/.venv/pyvenv.cfg"] {
+            try fx.file(f, bytes: 100)
+        }
+        try fx.dir("proj/node_modules")
+        try fx.file("proj/package.json", bytes: 100)
+        let tree = try Scanner.scan(fx.root)
+
+        for d in looksRegenerable { #expect(try kind(tree, d) == nil, "\(d) belongs to installed software") }
+        #expect(try kind(tree, "proj/node_modules") == .nodeModules)
+        #expect(tree.snapshot().regenerableIndex().roots == [try #require(tree.node(at: "proj/node_modules"))])
     }
 
     @Test func genericNamesNeedTheirProjectFile() throws {

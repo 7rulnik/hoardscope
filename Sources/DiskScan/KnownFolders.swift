@@ -72,7 +72,46 @@ extension KnownFolder {
 
 extension FileTree {
     /// What kind of well-known regenerable folder `id` is, if any.
+    ///
+    /// Never inside installed software — an app or framework bundle (deleting anything in there
+    /// breaks the app and its code signature), an editor's extensions, or system locations (/System,
+    /// /usr, root-level /Library) —
+    /// even when the folder looks like project output (Electron apps ship a node_modules).
     public func knownFolder(_ id: NodeID) -> KnownFolder? {
+        guard let known = classify(id) else { return nil }
+        return isInsideInstalledSoftware(id) ? nil : known
+    }
+
+    /// Bundle-like folders whose contents belong to the software, never to a project.
+    static let bundleExtensions: Set<String> = [
+        "app", "framework", "bundle", "appex", "xpc", "plugin", "kext", "dext", "systemextension", "component",
+        "prefpane", "qlgenerator", "mdimporter", "saver", "photoslibrary", "musiclibrary", "tvlibrary",
+        "fcpbundle", "logicx", "xcarchive",
+    ]
+    /// `<editor>/extensions` folders: installed extensions, not projects.
+    static let editorFolders: Set<Substring> = [".vscode", ".vscode-insiders", ".vscode-oss", ".cursor", ".windsurf", ".positron"]
+
+    /// Checked only for folders that matched a rule, so the path walk stays cheap.
+    func isInsideInstalledSoftware(_ id: NodeID) -> Bool {
+        var path = self.path(id)
+        if path.hasPrefix(Self.dataVolume + "/") { path.removeFirst(Self.dataVolume.count) }
+        for prefix in ["/System/", "/usr/", "/Library/", "/bin/", "/sbin/"] where path.hasPrefix(prefix) {
+            return true
+        }
+        let ancestors = path.split(separator: "/").dropLast()
+        for (i, component) in ancestors.enumerated() {
+            if let dot = component.lastIndex(of: "."),
+               Self.bundleExtensions.contains(component[component.index(after: dot)...].lowercased()) {
+                return true
+            }
+            if component == "extensions", i > 0, Self.editorFolders.contains(ancestors[ancestors.index(ancestors.startIndex, offsetBy: i - 1)]) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func classify(_ id: NodeID) -> KnownFolder? {
         let index = id.index
         guard nodes[index].kind == .directory else { return nil }
         let name = self.name(id)
@@ -84,8 +123,9 @@ extension FileTree {
         func parentName() -> String? { parentIndex >= 0 ? self.name(NodeID(Int32(parentIndex))) : nil }
 
         switch name {
-        case "node_modules": return .nodeModules
-        case "bower_components": return .bowerComponents
+        // A project's dependencies sit next to its manifest; lib/node_modules (global installs) doesn't.
+        case "node_modules" where parentHas("package.json"): return .nodeModules
+        case "bower_components" where parentHas("bower.json"): return .bowerComponents
         case ".pnpm-store": return .pnpmStore
         case ".npm": return .npmCache
         case ".next": return .jsBuild("Next.js")

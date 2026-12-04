@@ -42,6 +42,7 @@ import Quartz
             try file("deep/d2/d3/d4/d5/leaf.bin", 1_000)
             for i in 0 ..< 80 { try file("many/f\(i).txt", 1) }
             try file("deep/node_modules/m.js", 1_000)
+            try file("deep/package.json", 100)
             try file("clones/orig.bin", 20_000)
             guard clonefile(root.appendingPathComponent("clones/orig.bin").path,
                             root.appendingPathComponent("clones/copy.bin").path, 0) == 0 else {
