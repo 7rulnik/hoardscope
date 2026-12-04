@@ -78,7 +78,7 @@ public enum Scanner {
             }
         }
 
-        let state = ScanState(rootPath: rootPath)
+        let state = ScanState(rootPath: rootPath, reclaimable: options.reclaimableSizes)
         let group = DispatchGroup()
         for _ in 0 ..< max(1, options.threads) {
             group.enter()
@@ -219,6 +219,14 @@ public enum Scanner {
             }
         }
         if nodes[0].flags.contains(.unreadable) { stats.unreadable.append(NodeID(0)) }
+        if reclaimable {
+            // Deleting the root frees a hard-linked file only if all its links are inside, and frees
+            // a group of pure clones (each with private size 0) only if every copy is inside.
+            var adjustment: Int64 = 0
+            for g in state.linkGroups.values where g.seen < g.total { adjustment -= Int64(g.privateSize) }
+            for g in state.cloneGroups.values where g.seen >= g.total { adjustment += Int64(g.allocSize) }
+            stats.reclaimableAdjustment = adjustment
+        }
 
         let order = sortChildren(nodes)
         timing(&stats)
@@ -267,12 +275,18 @@ final class ScanState: @unchecked Sendable {
     var nodes = ContiguousArray<RawNode>()
     var names = ContiguousArray<UInt8>()
     var seenHardLinks = Set<UInt64>()
+    let reclaimable: Bool
+    /// Reclaimable mode: links of each multiply-linked inode seen inside the scan.
+    var linkGroups: [UInt64: (seen: UInt32, total: UInt32, privateSize: UInt64)] = [:]
+    /// Reclaimable mode: members of each pure-clone group seen inside the scan.
+    var cloneGroups: [UInt64: (seen: UInt32, total: UInt32, allocSize: UInt64)] = [:]
     var stack: [Job] = []
     var active = 0
     var rootError: Int32 = 0
 
-    init(rootPath: String) {
+    init(rootPath: String, reclaimable: Bool) {
         self.rootPath = rootPath
+        self.reclaimable = reclaimable
         nodes.reserveCapacity(1 << 16)
         names.reserveCapacity(1 << 20)
         var root = RawNode()
@@ -295,7 +309,17 @@ final class ScanState: @unchecked Sendable {
             if node.kind == .file { node.largestFile = Int32(base + j) }
             nodes.append(node)
         }
-        for (j, fileID) in batch.hardLinks where !seenHardLinks.insert(fileID).inserted {
+        if reclaimable {
+            for link in batch.hardLinks {
+                let size = batch.nodes[link.index].privateSize
+                linkGroups[link.fileID, default: (0, link.linkCount, size)].seen += 1
+            }
+            for clone in batch.clones {
+                let size = batch.nodes[clone.index].allocSize
+                cloneGroups[clone.cloneID, default: (0, clone.groupSize, size)].seen += 1
+            }
+        }
+        for (j, fileID, _) in batch.hardLinks where !seenHardLinks.insert(fileID).inserted {
             nodes[base + j].allocSize = 0
             nodes[base + j].logicalSize = 0
             nodes[base + j].privateSize = 0

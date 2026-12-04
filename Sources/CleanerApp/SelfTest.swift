@@ -32,6 +32,11 @@ import Quartz
             try file("top.bin", 100_000)
             try file("deep/d2/d3/d4/d5/leaf.bin", 1_000)
             for i in 0 ..< 80 { try file("many/f\(i).txt", 1) }
+            try file("clones/orig.bin", 20_000)
+            guard clonefile(root.appendingPathComponent("clones/orig.bin").path,
+                            root.appendingPathComponent("clones/copy.bin").path, 0) == 0 else {
+                throw CocoaError(.fileWriteUnknown)
+            }
         } catch {
             print("fixture: \(error)")
             return false
@@ -75,7 +80,7 @@ import Quartz
         func selectedNames() -> [String] { model.selection.dropFirst().map(tree.name) }
 
         check(tables().count == 1, "one column after scan")
-        check(names(tables()[0]) == ["dirA", "dirB", "many", "top.bin", "deep"], "root column sorted by size: \(names(tables()[0]))")
+        check(names(tables()[0]) == ["dirA", "dirB", "many", "top.bin", "clones", "deep"], "root column sorted by size: \(names(tables()[0]))")
 
         tables()[0].selectRowIndexes([0], byExtendingSelection: false)
         await settle()
@@ -147,7 +152,7 @@ import Quartz
         trashed += model.lastTrashed
         await settle()
         check(!fm.fileExists(atPath: root.appendingPathComponent("dirB").path), "selected folder dirB trashed")
-        check(names(tables()[0]) == ["dirA", "many", "top.bin", "deep"], "root column updated: \(names(tables()[0]))")
+        check(names(tables()[0]) == ["dirA", "many", "top.bin", "clones", "deep"], "root column updated: \(names(tables()[0]))")
         check(model.selection == [tree.root] && tables().count == 1, "selection falls back to the root")
         check(!model.largestFiles.contains { tree.name($0) == "mid.bin" }, "largest-files list drops trashed files")
 
@@ -188,6 +193,19 @@ import Quartz
                 check(column.numberOfRows == 80 && inner.contentView.bounds.origin.y > 0,
                       "vertical scroll still scrolls inside a long column (y = \(inner.contentView.bounds.origin.y))")
             }
+        }
+
+        // "What would deleting free?" counts a clone pair once, not twice.
+        if let clones = tree.children(tree.root).first(where: { tree.name($0) == "clones" }) {
+            var st = stat()
+            lstat(root.appendingPathComponent("clones/orig.bin").path, &st)
+            let one = UInt64(st.st_blocks) * 512
+            model.reveal(clones)
+            model.calculateReclaimable(clones)
+            await waitFor { if case .done = model.reclaimable[clones] { true } else { false } }
+            check(tree.size(clones) == 2 * one, "clone pair shows twice the size on disk")
+            check(model.reclaimable[clones] == .done(one, sizeThen: 2 * one),
+                  "…but deleting it frees one copy: \(String(describing: model.reclaimable[clones]))")
         }
 
         trashed.forEach { try? fm.removeItem(at: $0) }

@@ -234,6 +234,7 @@ struct StatusBar: View {
                     .monospacedDigit()
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
+                ReclaimableLabel(model: model, id: id)
             }
         }
         .font(.callout)
@@ -246,6 +247,38 @@ struct StatusBar: View {
         if tree.logicalSize(id) != tree.size(id) { parts.append("\(Format.bytes(tree.logicalSize(id))) logical") }
         if tree.isDirectory(id) { parts.append("\(tree.itemCount(id).formatted()) files") }
         return parts.joined(separator: " · ")
+    }
+}
+
+/// "Frees ≈ X" for the selected item, calculated on request.
+private struct ReclaimableLabel: View {
+    let model: ScanModel
+    let id: NodeID
+
+    static let explanation = "How much space deleting this would give back. Blocks shared with other files "
+        + "are not counted; copies of the same data (APFS clones, hard links) count once when every copy "
+        + "is inside, and not at all otherwise. Blocks still held by local Time Machine snapshots come "
+        + "back only when those snapshots expire."
+
+    var body: some View {
+        switch model.reclaimable[id] {
+        case nil:
+            Button("What would deleting free?") { model.calculateReclaimable(id) }
+                .buttonStyle(.link)
+                .help(Self.explanation)
+        case .calculating:
+            HStack(spacing: 4) {
+                ProgressView().controlSize(.mini)
+                Text("Calculating…").foregroundStyle(.secondary)
+            }
+        case .done(let bytes, _):
+            Text("· frees ≈ \(Format.bytes(bytes))")
+                .monospacedDigit()
+                .fontWeight(.medium)
+                .help(Self.explanation)
+        case .failed(let message):
+            Text("· couldn’t calculate").foregroundStyle(.secondary).help(message)
+        }
     }
 }
 

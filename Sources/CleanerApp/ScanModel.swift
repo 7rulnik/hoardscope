@@ -124,6 +124,15 @@ final class ScanModel {
     /// Select this item once a refresh brings it (back) into the tree — e.g. after Undo.
     private var pendingReveal: (parent: NodeID, name: String)?
 
+    enum Reclaimable: Equatable {
+        case calculating
+        /// Estimated bytes freed, and the item's size when it was calculated (to notice changes).
+        case done(UInt64, sizeThen: UInt64)
+        case failed(String)
+    }
+    /// "What would deleting this free?" results, per item, kept until the item changes.
+    private(set) var reclaimable: [NodeID: Reclaimable] = [:]
+
     var selectedNode: NodeID? { selection.count > 1 ? selection.last : nil }
 
     // MARK: Scanning
@@ -134,6 +143,7 @@ final class ScanModel {
         tree = nil
         pendingRefresh = [:]
         pendingReveal = nil
+        reclaimable = [:]
         undoManager.removeAllActions()
         undoChanged()
         selection = []
@@ -379,8 +389,33 @@ final class ScanModel {
             pendingReveal = nil
             selection = tree.ancestry(restored)
         }
+        reclaimable = reclaimable.filter { id, state in
+            guard !tree.isRemoved(id) else { return false }
+            if case .done(_, let sizeThen) = state { return tree.size(id) == sizeThen }
+            return true
+        }
         revision += 1
         refreshDerived()
+    }
+
+    // MARK: Space freed by deleting
+
+    /// Works out, off the main thread, how much deleting `id` would really free (clone and
+    /// snapshot aware). Folders are rescanned for this, so it can take a while for big ones.
+    func calculateReclaimable(_ id: NodeID) {
+        guard let tree, reclaimable[id] != .calculating else { return }
+        reclaimable[id] = .calculating
+        let path = tree.path(id), sizeThen = tree.size(id)
+        Task {
+            let result = await Task.detached(priority: .userInitiated) {
+                Result { try Scanner.reclaimableBytes(atPath: path) }
+            }.value
+            guard self.tree === tree, !tree.isRemoved(id) else { return }
+            switch result {
+            case .success(let bytes): reclaimable[id] = .done(bytes, sizeThen: sizeThen)
+            case .failure(let error): reclaimable[id] = .failed("\(error)")
+            }
+        }
     }
 
     // MARK: Quick Look

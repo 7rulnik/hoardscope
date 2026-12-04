@@ -261,6 +261,10 @@ final class BrowserColumn: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         menu.addItem(ClosureMenuItem("Reveal in Finder") { model.revealInFinder(id) })
         menu.addItem(ClosureMenuItem("Open") { model.open(id) })
         menu.addItem(ClosureMenuItem("Copy Path") { model.copyPath(id) })
+        menu.addItem(ClosureMenuItem("Calculate Space Freed by Deleting") {
+            model.reveal(id)
+            model.calculateReclaimable(id)
+        })
         menu.addItem(.separator())
         menu.addItem(ClosureMenuItem("Move to Trash") { model.moveToTrash([id]) })
     }

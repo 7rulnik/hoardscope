@@ -64,6 +64,9 @@ public struct ScanStats: Sendable {
     public var dataless = 0
     public var hardLinkDuplicates = 0
     public var reclaimableSizes = false
+    /// Reclaimable scans: correction to the root's summed private sizes for hard links and clone
+    /// groups that are (in)complete within the scan. See `FileTree.reclaimableEstimate`.
+    public var reclaimableAdjustment: Int64 = 0
 }
 
 /// The result of a scan: an in-memory tree that can be navigated without touching the disk.
@@ -137,6 +140,15 @@ public final class FileTree: @unchecked Sendable {
     public func reclaimableSize(_ id: NodeID) -> UInt64? {
         stats.reclaimableSizes ? nodes[id.index].privateSize : nil
     }
+    /// Reclaimable scans only: about how many bytes deleting the whole scanned root would free.
+    /// Counts blocks no file outside shares; copies of the same data (pure APFS clones) and hard
+    /// links count once when every copy is inside, and not at all otherwise. Blocks also held by
+    /// local snapshots are only freed once those snapshots go away.
+    public var reclaimableEstimate: UInt64? {
+        guard stats.reclaimableSizes else { return nil }
+        return UInt64(max(0, Int64(nodes[0].privateSize) + stats.reclaimableAdjustment))
+    }
+
     /// Number of non-directory entries in the subtree.
     public func itemCount(_ id: NodeID) -> Int { Int(nodes[id.index].itemCount) }
 

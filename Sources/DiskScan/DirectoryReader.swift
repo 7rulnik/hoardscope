@@ -5,8 +5,10 @@ struct Batch {
     var nodes: [RawNode] = []
     /// Name bytes; `RawNode.nameOffset` is relative to this buffer until merged.
     var names: [UInt8] = []
-    /// Regular files with more than one hard link: (index in `nodes`, inode).
-    var hardLinks: [(index: Int, fileID: UInt64)] = []
+    /// Regular files with more than one hard link: (index in `nodes`, inode, number of links).
+    var hardLinks: [(index: Int, fileID: UInt64, linkCount: UInt32)] = []
+    /// Reclaimable mode only: files that are pure APFS clones of others (index, clone id, group size).
+    var clones: [(index: Int, cloneID: UInt64, groupSize: UInt32)] = []
     /// Subdirectories to descend into: (index in `nodes`, name).
     var subdirectories: [(index: Int, name: String)] = []
 
@@ -14,6 +16,7 @@ struct Batch {
         nodes.removeAll(keepingCapacity: true)
         names.removeAll(keepingCapacity: true)
         hardLinks.removeAll(keepingCapacity: true)
+        clones.removeAll(keepingCapacity: true)
         subdirectories.removeAll(keepingCapacity: true)
     }
 }
@@ -37,7 +40,8 @@ final class DirectoryReader {
             | ATTR_CMN_OBJTYPE | ATTR_CMN_FLAGS | ATTR_CMN_FILEID)
         al.dirattr = attrgroup_t(ATTR_DIR_MOUNTSTATUS)
         al.fileattr = attrgroup_t(ATTR_FILE_LINKCOUNT | ATTR_FILE_TOTALSIZE | ATTR_FILE_ALLOCSIZE)
-        al.forkattr = reclaimable ? attrgroup_t(ATTR_CMNEXT_PRIVATESIZE) : 0
+        al.forkattr = reclaimable
+            ? attrgroup_t(ATTR_CMNEXT_PRIVATESIZE | ATTR_CMNEXT_CLONEID | ATTR_CMNEXT_CLONE_REFCNT) : 0
         attrList.initialize(to: al)
         // ATTR_CMN_EXTENDED makes forkattr mean "extended common attributes" (PRIVATESIZE).
         options = reclaimable ? UInt64(FSOPT_ATTR_CMN_EXTENDED) : 0
@@ -95,8 +99,10 @@ final class DirectoryReader {
         let linkCount = take(file & attrgroup_t(ATTR_FILE_LINKCOUNT) != 0, UInt32.self, default: 1)
         let totalSize = take(file & attrgroup_t(ATTR_FILE_TOTALSIZE) != 0, Int64.self, default: 0)
         let allocSize = take(file & attrgroup_t(ATTR_FILE_ALLOCSIZE) != 0, Int64.self, default: 0)
-        let privateSize = take(returned.forkattr & attrgroup_t(ATTR_CMNEXT_PRIVATESIZE) != 0,
-                               Int64.self, default: allocSize)
+        let ext = returned.forkattr
+        let privateSize = take(ext & attrgroup_t(ATTR_CMNEXT_PRIVATESIZE) != 0, Int64.self, default: allocSize)
+        let cloneID = take(ext & attrgroup_t(ATTR_CMNEXT_CLONEID) != 0, UInt64.self, default: 0)
+        let cloneGroupSize = take(ext & attrgroup_t(ATTR_CMNEXT_CLONE_REFCNT) != 0, UInt32.self, default: 1)
 
         var node = RawNode()
         switch objType {
@@ -127,6 +133,7 @@ final class DirectoryReader {
 
         let index = batch.nodes.count
         batch.nodes.append(node)
-        if node.kind == .file, linkCount > 1 { batch.hardLinks.append((index, fileID)) }
+        if node.kind == .file, linkCount > 1 { batch.hardLinks.append((index, fileID, linkCount)) }
+        if node.kind == .file, cloneGroupSize > 1 { batch.clones.append((index, cloneID, cloneGroupSize)) }
     }
 }
