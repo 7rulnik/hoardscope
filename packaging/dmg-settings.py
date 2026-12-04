@@ -17,7 +17,9 @@ icon = defines.get("icon")          # the volume's icon in Finder's sidebar and 
 
 format = "ULFO"                     # LZFSE: compact, and opens on every macOS the app runs on
 
-window_rect = ((200, 120), (540, 360))
+# Tall enough for the labels even when Finder adds its tab bar, path bar and status bar: those are
+# global Finder settings that override a DMG's own, and they take ~90 pt of the window's height.
+window_rect = ((200, 120), (540, 420))
 default_view = "icon-view"
 show_toolbar = False
 show_pathbar = False
@@ -28,6 +30,6 @@ show_tab_view = False
 icon_size = 128
 text_size = 14
 icon_locations = {
-    name: (140, 170),
-    "Applications": (400, 170),
+    name: (140, 150),
+    "Applications": (400, 150),
 }
