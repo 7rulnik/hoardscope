@@ -4,7 +4,7 @@
 # For each release: set `version` and `sha256` (scripts/make-dmg.sh prints the checksum), attach
 # the DMG to the GitHub release under the name in `url`, and copy this file to the tap.
 cask "hoardscope" do
-  version "0.1"
+  version "1.0.0"
   sha256 "bfaa1194ae87dd92bcbf0de574b8d42a6bcca24a2fb27328a5d1dc52fe758ae3"
 
   url "https://github.com/7rulnik/hoardscope/releases/download/v#{version}/Hoardscope-#{version}.dmg"

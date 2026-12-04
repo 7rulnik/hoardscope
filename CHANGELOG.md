@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1 — first release
+## 1.0.0 — first release
 
 - Scan a drive or folder once (bulk directory reads on several threads), then browse it in Finder-style
   columns sorted by size or name, with size bars, the hottest path marked and a Largest Files list.

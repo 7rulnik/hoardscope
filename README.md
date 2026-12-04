@@ -1,4 +1,8 @@
-# Hoardscope
+<p align="center">
+  <img src="docs/icon.png" width="128" height="128" alt="Hoardscope icon">
+</p>
+
+<h1 align="center">Hoardscope</h1>
 
 A disk space analyzer for macOS. It scans a drive or folder once, keeps every size in memory, and then
 lets you browse the whole tree in Finder-style columns with no waiting. Folders are sorted by size and
