@@ -55,6 +55,10 @@ enum Format {
         case .elixir, .haskell, .dotnet, .terraform: .systemPurple
         case .zig: .systemYellow
         case .cmake: .systemGreen
+        case .dart: NSColor(srgbRed: 0.0, green: 0.55, blue: 0.80, alpha: 1)
+        case .php: .systemIndigo
+        case .ruby: .systemRed
+        case .gameEngine: .systemPink
         case .macOS, .generic: .secondaryLabelColor
         }
     }

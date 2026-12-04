@@ -12,13 +12,13 @@ import Testing
         let dirs = ["web/node_modules/left-pad/node_modules", "web/.next", "rusty/target/debug", "tool/target",
                     "pkg/.build", "ios/Pods", "py/__pycache__", "py/.venv/bin", "app/build", "app/.gradle",
                     "ex/_build", "ex/deps", "proj/CMakeFiles", "cmake-build-debug", "lib/obj",
-                    "Library/Developer/Xcode/DerivedData", "Library/Caches/com.example", "tagged", ".Trash",
+                    "Library/Developer/Xcode/DerivedData", "Library/Caches/com.example", ".Trash",
                     "home/.yarn/cache", "go/pkg/mod"]
         for d in dirs { try fx.dir(d) }
         for f in ["web/package.json", "web/node_modules/left-pad/package.json",
                   "rusty/Cargo.toml", "tool/target/.rustc_info.json", "pkg/Package.swift", "ios/Podfile",
                   "py/.venv/pyvenv.cfg", "app/build.gradle.kts", "ex/mix.exs", "lib/thing.csproj",
-                  "tagged/CACHEDIR.TAG", "web/node_modules/left-pad/index.js"] {
+                  "web/node_modules/left-pad/index.js"] {
             try fx.file(f, bytes: 100)
         }
         let tree = try Scanner.scan(fx.root)
@@ -41,7 +41,6 @@ import Testing
         #expect(try kind(tree, "lib/obj") == .dotnetObj)
         #expect(try kind(tree, "Library/Developer/Xcode/DerivedData") == .derivedData)
         #expect(try kind(tree, "Library/Caches") == .macCaches)
-        #expect(try kind(tree, "tagged") == .cacheTag)
         #expect(try kind(tree, ".Trash")?.kind == .trash)
         #expect(try kind(tree, "home/.yarn/cache") == .yarnCache)
         #expect(try kind(tree, "go/pkg/mod") == .goModules)
@@ -69,6 +68,59 @@ import Testing
         for d in looksRegenerable { #expect(try kind(tree, d) == nil, "\(d) belongs to installed software") }
         #expect(try kind(tree, "proj/node_modules") == .nodeModules)
         #expect(tree.snapshot().regenerableIndex().roots == [try #require(tree.node(at: "proj/node_modules"))])
+    }
+
+    @Test func recognizesToolsFromMolesList() throws {
+        let fx = try Fixture()
+        let dirs = ["js/.vite", "js/.nx", "js/.astro", "js/.docusaurus", "js/.expo", "js/.output", "js/.cache/vitest",
+                    "js/coverage", "js/.nyc_output", "Users/alice/.cache/uv", "Users/alice/.pub-cache",
+                    "Users/alice/.bun/install/cache", "Users/alice/.yarn/berry/cache", "Users/alice/.cargo/git",
+                    "Users/alice/.nuget/packages", "Users/alice/.cocoapods/repos", "Users/alice/miniconda3/pkgs",
+                    "mvn/target", "rn/android/app/.cxx", "flutter/build", "flutter/.dart_tool", "ios/Carthage",
+                    "py/.nox", "py/.eggs", "py/htmlcov", "net/bin", "php/vendor", "rb/vendor/bundle",
+                    "tf/.terragrunt-cache", "game/Library", "game/Assets", "game/ProjectSettings", "gd/.godot",
+                    "Library/Developer/Xcode/DocumentationCache", "Library/Developer/CoreSimulator/Caches",
+                    "Library/Developer/XCTestDevices"]
+        for d in dirs { try fx.dir(d) }
+        for f in ["js/package.json", "mvn/pom.xml", "rn/android/app/build.gradle", "flutter/pubspec.yaml",
+                  "ios/Cartfile", "py/pyproject.toml", "net/app.csproj", "php/composer.json", "rb/Gemfile",
+                  "gd/project.godot"] {
+            try fx.file(f, bytes: 100)
+        }
+        let tree = try Scanner.scan(fx.root)
+
+        let expected: [String: KnownFolder] = [
+            "js/.vite": .jsCache("Vite"), "js/.nx": .jsCache("Nx"), "js/.astro": .jsBuild("Astro"),
+            "js/.docusaurus": .jsBuild("Docusaurus"), "js/.expo": .jsCache("Expo"), "js/.output": .jsBuild("Nuxt / Nitro"),
+            "js/.cache": .jsToolCache, "js/coverage": .jsCoverage, "js/.nyc_output": .jsCoverage,
+            "Users/alice/.cache": .homeCache, "Users/alice/.pub-cache": .pubCache,
+            "Users/alice/.bun/install/cache": .bunCache, "Users/alice/.yarn/berry/cache": .yarnCache,
+            "Users/alice/.cargo/git": .cargoGit, "Users/alice/.nuget/packages": .nugetPackages,
+            "Users/alice/.cocoapods/repos": .cocoapodsRepos, "Users/alice/miniconda3/pkgs": .condaPackages,
+            "mvn/target": .mavenTarget, "rn/android/app/.cxx": .androidNative, "flutter/build": .flutterBuild,
+            "flutter/.dart_tool": .dartTool, "ios/Carthage": .carthage, "py/.nox": .nox, "py/.eggs": .pythonEggs,
+            "py/htmlcov": .pythonCoverage, "net/bin": .dotnetBin, "php/vendor": .composerVendor,
+            "rb/vendor/bundle": .bundlerGems, "tf/.terragrunt-cache": .terragrunt, "game/Library": .unityLibrary,
+            "gd/.godot": .godotCache, "Library/Developer/Xcode/DocumentationCache": .xcodeDocs,
+            "Library/Developer/CoreSimulator/Caches": .simulatorCaches, "Library/Developer/XCTestDevices": .testDevices,
+        ]
+        for (path, folder) in expected.sorted(by: { $0.key < $1.key }) {
+            #expect(try kind(tree, path) == folder, "\(path)")
+        }
+    }
+
+    @Test func lookAlikesStayOut() throws {
+        let fx = try Fixture()
+        let dirs = ["backups/vm-images", "home/.local/pipx/venvs/black", "loose/coverage", "loose/.cache", "loose/.vite",
+                    "go/vendor", "random/target", "random/bin", "notes/Library", "x/pkgs"]
+        for d in dirs { try fx.dir(d) }
+        for f in ["backups/vm-images/CACHEDIR.TAG",               // excluded from backups, not regenerable
+                  "home/.local/pipx/venvs/black/pyvenv.cfg",      // an installed command-line tool
+                  "go/go.mod"] {
+            try fx.file(f, bytes: 100)
+        }
+        let tree = try Scanner.scan(fx.root)
+        for d in dirs { #expect(try kind(tree, d) == nil, "\(d) should not be recognized") }
     }
 
     @Test func genericNamesNeedTheirProjectFile() throws {
