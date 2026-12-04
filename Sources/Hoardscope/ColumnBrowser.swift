@@ -508,10 +508,10 @@ final class RowView: NSTableCellView {
         let flags = tree.flags(id)
         name.stringValue = tree.name(id)
         size.stringValue = Format.bytes(bytes)
-        let known = isDirectory ? tree.knownFolder(id) : nil
-        if let known {
-            icon.image = Icons.symbol(for: known)
-            icon.contentTintColor = Icons.color(for: known)
+        let mark = isDirectory ? Icons.mark(tree, id) : nil
+        if let mark {
+            icon.image = Icons.symbol(named: mark.symbol)
+            icon.contentTintColor = mark.color
         } else {
             icon.image = Icons.icon(for: tree.name(id), kind: tree.kind(id))
             icon.contentTintColor = nil
@@ -539,7 +539,7 @@ final class RowView: NSTableCellView {
             : flags.contains(.dataless) ? "In iCloud, not stored on this Mac"
             : flags.contains(.mountPoint) ? "Another volume is mounted here (not scanned)"
             : flags.contains(.firmlink) ? "Firmlink — its contents are counted where they really live"
-            : known.map { "\($0.title). \($0.regenerate)" }
+            : mark.map { "\($0.title). \($0.detail)" }
             ?? (hotFolder ? "Contains some of the largest files" : nil)
         if tip != toolTip { toolTip = tip }
         applyColors()

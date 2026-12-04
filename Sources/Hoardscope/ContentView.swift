@@ -402,11 +402,11 @@ struct StatusBar: View {
                     .lineLimit(1)
                     .truncationMode(.head)
                     .textSelection(.enabled)
-                if let known = tree.knownFolder(id) {
-                    Label(known.title, systemImage: Icons.symbolName(for: known))
-                        .foregroundStyle(Color(nsColor: Icons.color(for: known)))
+                if let mark = Icons.mark(tree, id) {
+                    Label(mark.title, systemImage: mark.symbol)
+                        .foregroundStyle(Color(nsColor: mark.color))
                         .lineLimit(1)
-                        .help(known.regenerate)
+                        .help(mark.detail)
                         .layoutPriority(1)
                 }
                 Spacer(minLength: 16)
@@ -526,12 +526,12 @@ struct SearchResultsView: View {
         guard let tree = model.tree, let result = model.searchResult else { return [] }
         let rootPath = tree.path(tree.root)
         var rows = result.matches.filter { !tree.isRemoved($0) }.map { id -> Row in
-            let known = tree.knownFolder(id)
+            let mark = Icons.mark(tree, id)
             let parentPath = tree.parent(id).map(tree.path) ?? ""
             let location = parentPath == rootPath ? "" : String(parentPath.dropFirst(rootPath.count + 1))
             return Row(id: id, name: tree.name(id), size: tree.size(id), location: location,
-                       icon: known.flatMap(Icons.symbol) ?? Icons.icon(for: tree.name(id), kind: tree.kind(id)),
-                       tint: known.map(Icons.color))
+                       icon: mark.flatMap { Icons.symbol(named: $0.symbol) } ?? Icons.icon(for: tree.name(id), kind: tree.kind(id)),
+                       tint: mark?.color)
         }
         if model.sortOrder == .name {
             rows.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }

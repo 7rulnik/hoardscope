@@ -34,13 +34,52 @@ enum Format {
         }
     }
 
-    static func symbol(for known: KnownFolder) -> NSImage? {
-        let name = symbolName(for: known)
+    static func symbol(for known: KnownFolder) -> NSImage? { symbol(named: symbolName(for: known)) }
+
+    static func symbol(named name: String) -> NSImage? {
         if let cached = cache["symbol." + name] { return cached }
-        let image = NSImage(systemSymbolName: name, accessibilityDescription: known.title)?
+        let image = NSImage(systemSymbolName: name, accessibilityDescription: nil)?
             .withSymbolConfiguration(.init(pointSize: 12, weight: .medium))
         cache["symbol." + name] = image
         return image
+    }
+
+    /// The symbol a folder shows in place of the plain folder icon, in the columns, search results and
+    /// status bar. Regenerable folders come first (that is what matters for freeing space), then Git.
+    struct FolderMark {
+        let symbol: String
+        let color: NSColor
+        let title: String
+        let detail: String
+    }
+
+    static func mark(_ tree: FileTree, _ id: NodeID) -> FolderMark? {
+        guard tree.isDirectory(id) else { return nil }
+        if let known = tree.knownFolder(id) {
+            return FolderMark(symbol: symbolName(for: known), color: color(for: known), title: known.title,
+                              detail: known.regenerate)
+        }
+        return tree.gitRole(id).map(mark(for:))
+    }
+
+    /// Git's own orange-red.
+    static let gitColor = NSColor(srgbRed: 0.94, green: 0.31, blue: 0.20, alpha: 1)
+
+    static func mark(for role: GitRole) -> FolderMark {
+        switch role {
+        case .repository:
+            FolderMark(symbol: "arrow.triangle.branch", color: gitColor, title: "Git repository",
+                       detail: "Its history and any unpushed work live in its .git folder.")
+        case .linkedCheckout:
+            FolderMark(symbol: "arrow.triangle.branch", color: gitColor, title: "Git worktree or submodule",
+                       detail: "Its history lives in another repository; the .git file here points there.")
+        case .bareRepository:
+            FolderMark(symbol: "arrow.triangle.branch", color: gitColor, title: "Bare Git repository",
+                       detail: "History only, without working files, as kept by servers and mirrors.")
+        case .gitDirectory:
+            FolderMark(symbol: "clock.arrow.circlepath", color: gitColor, title: "Git history",
+                       detail: "Commits, objects and stashes. Can’t be recreated: unpushed work exists only here.")
+        }
     }
 
     static func color(for known: KnownFolder) -> NSColor {

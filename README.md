@@ -21,6 +21,9 @@ goes, and anything you remove goes to the Trash, with Undo.
   package-manager caches and more are flagged with icons. A **Regenerable** filter shows only those
   folders, with totals per kind. Generic names such as `build` or `target` count only next to their
   tool's project file, and nothing inside installed apps or frameworks counts.
+- **Git repositories** are marked: working copies, worktrees and submodules, bare repositories, and
+  each `.git` folder. That history is never counted as regenerable, since unpushed work exists only
+  there.
 - **Search.** Finds names across millions of entries as you type.
 - **What would deleting free?** Shows the space actually freed: APFS clones and hard links shared with
   files outside the selection are not counted.
