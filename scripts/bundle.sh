@@ -15,6 +15,8 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp ".build/$CONFIG/Cleaner" "$APP/Contents/MacOS/Cleaner"
 cp Support/Info.plist "$APP/Contents/Info.plist"
+# Every build gets its own build number (CFBundleVersion), so builds are distinguishable.
+/usr/libexec/PlistBuddy -c "Set :CFBundleVersion $(date +%Y%m%d.%H%M%S)" "$APP/Contents/Info.plist"
 IDENTITY="${CODESIGN_IDENTITY:-}"
 if [ -z "$IDENTITY" ]; then
   IDENTITY="$(security find-certificate -c "Cleaner Local Code Signing" -Z 2>/dev/null | awk '/SHA-1/ {print $3}')"
