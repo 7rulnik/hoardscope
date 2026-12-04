@@ -9,10 +9,16 @@ let package = Package(
         .executable(name: "dscan", targets: ["dscan"]),
         .executable(name: "Hoardscope", targets: ["Hoardscope"]),
     ],
+    dependencies: [
+        // In-app updates (the app only; the engine and dscan have no dependencies).
+        .package(url: "https://github.com/sparkle-project/Sparkle", from: "2.10.1"),
+    ],
     targets: [
         .target(name: "DiskScan"),
         .executableTarget(name: "dscan", dependencies: ["DiskScan"]),
-        .executableTarget(name: "Hoardscope", dependencies: ["DiskScan"], path: "Sources/Hoardscope"),
+        .executableTarget(name: "Hoardscope",
+                          dependencies: ["DiskScan", .product(name: "Sparkle", package: "Sparkle")],
+                          path: "Sources/Hoardscope"),
         .testTarget(name: "DiskScanTests", dependencies: ["DiskScan"]),
     ]
 )

@@ -16,6 +16,11 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp ".build/$CONFIG/Hoardscope" "$APP/Contents/MacOS/Hoardscope"
 cp Support/Info.plist "$APP/Contents/Info.plist"
 cp Support/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
+# Sparkle (in-app updates) ships as a framework next to the executable; the app finds it through
+# an rpath into Contents/Frameworks (swift build only adds @loader_path, for running unbundled).
+mkdir -p "$APP/Contents/Frameworks"
+ditto ".build/$CONFIG/Sparkle.framework" "$APP/Contents/Frameworks/Sparkle.framework"
+install_name_tool -add_rpath @executable_path/../Frameworks "$APP/Contents/MacOS/Hoardscope" 2>/dev/null
 # Every build gets its own build number (CFBundleVersion), so builds are distinguishable.
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $(date +%Y%m%d.%H%M%S)" "$APP/Contents/Info.plist"
 IDENTITY="${CODESIGN_IDENTITY:-}"
@@ -32,9 +37,20 @@ if [ -z "$IDENTITY" ]; then
   done
 fi
 # CODESIGN_FLAGS: extra codesign flags, e.g. "--options runtime --timestamp" for notarization (make-dmg.sh).
-# shellcheck disable=SC2086
-if ! output="$(codesign --force ${CODESIGN_FLAGS:-} --sign "${IDENTITY:--}" "$APP" 2>&1)"; then
-  echo "$output" >&2
-  exit 1
-fi
+sign() {
+  # shellcheck disable=SC2086
+  if ! output="$(codesign --force ${CODESIGN_FLAGS:-} --sign "${IDENTITY:--}" "$@" 2>&1)"; then
+    echo "$output" >&2
+    exit 1
+  fi
+}
+# Inside out: Sparkle's helpers, the framework, then the app. One identity for all of it, so the
+# app's code signature covers Sparkle the same way it covers the app.
+SPARKLE="$APP/Contents/Frameworks/Sparkle.framework/Versions/B"
+for helper in "$SPARKLE/XPCServices/Installer.xpc" "$SPARKLE/XPCServices/Downloader.xpc" \
+              "$SPARKLE/Autoupdate" "$SPARKLE/Updater.app"; do
+  if [ -e "$helper" ]; then sign --preserve-metadata=entitlements "$helper"; fi
+done
+sign "$APP/Contents/Frameworks/Sparkle.framework"
+sign "$APP"
 echo "$APP (signed: ${IDENTITY_NAME:-ad-hoc})"

@@ -28,5 +28,9 @@
 	<true/>
 	<key>NSSupportsAutomaticTermination</key>
 	<false/>
+	<key>SUFeedURL</key>
+	<string>https://raw.githubusercontent.com/7rulnik/hoardscope/main/appcast.xml</string>
+	<key>SUPublicEDKey</key>
+	<string>5bmD86+GCe8Q8s+rWh0iLEfpn3iIYu3Q2OtTA9Y29Wo=</string>
 </dict>
 </plist>

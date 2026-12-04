@@ -14,6 +14,9 @@ cask "hoardscope" do
 
   depends_on macos: ">= :sequoia"
 
+  # The app updates itself (Sparkle); brew upgrade leaves it alone unless run with --greedy.
+  auto_updates true
+
   app "Hoardscope.app"
 
   caveats <<~EOS

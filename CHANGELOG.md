@@ -16,5 +16,7 @@
 - Drive scans end with the used space the scan can't see: the other volumes sharing the disk,
   snapshots, unreadable folders and purgeable space.
 - Network shares: saved scans open instantly and are rescanned in the background.
-- Light and dark mode. No network access, no telemetry.
+- Updates itself through Sparkle (Check for Updates… in the app menu); asks before checking
+  automatically. No telemetry.
+- Light and dark mode.
 - `dscan`, the same engine on the command line.

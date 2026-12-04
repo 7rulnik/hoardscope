@@ -15,6 +15,12 @@ struct HoardscopeApp: App {
         }
         .defaultSize(width: 1180, height: 720)
         .commands {
+            CommandGroup(after: .appInfo) {
+                Button("Check for Updates…") { appDelegate.updates.checkForUpdates() }
+                    .disabled(!appDelegate.updates.canCheck)
+                Toggle("Check for Updates Automatically", isOn: Bindable(appDelegate.updates).automaticallyChecks)
+                    .disabled(!appDelegate.updates.isRunning)
+            }
             CommandGroup(replacing: .newItem) {
                 Button("Open Folder…") { model.chooseFolderAndScan() }
                     .keyboardShortcut("o")
@@ -69,6 +75,7 @@ struct HoardscopeApp: App {
 final class AppDelegate: NSObject, NSApplicationDelegate, @preconcurrency QLPreviewPanelDataSource,
     @preconcurrency QLPreviewPanelDelegate {
     let model = ScanModel()
+    let updates = Updates()
 
     func applicationWillFinishLaunching(_ notification: Notification) {
         // AppKit reads `-key value` pairs from the command line and opens any leftover argument as a
@@ -81,6 +88,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, @preconcurrency QLPrev
         // Needed when launched as a bare executable (`swift run Hoardscope`) instead of an .app bundle.
         NSApp.setActivationPolicy(.regular)
         NSApp.activate()
+        // Test runs (self-test, snapshots, scratch store) never check for updates or ask about it.
+        if !LaunchOptions.isTestRun {
+            updates.start()
+            if CommandLine.arguments.contains("--check-updates-in-background") { updates.checkInBackground() }
+        }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
@@ -141,7 +153,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, @preconcurrency QLPrev
 ///   --appearance dark|light   force an appearance (for checking both)
 ///   --self-test           drive the real UI on a temporary folder (navigation, Move to Trash), then quit
 ///   --scratch-store       keep saved scans and recent folders in a temporary folder (for test runs)
+///   --check-updates-in-background   check for an update silently right away (testing updates)
 enum LaunchOptions {
+    /// Automated runs: no update checks, nothing that would wait for a person.
+    static var isTestRun: Bool {
+        let args = CommandLine.arguments
+        return ["--self-test", "--snapshot", "--scratch-store"].contains(where: args.contains)
+    }
+
     /// Set by --scratch-store; removed when the app quits.
     @MainActor static var scratchStore: URL?
 

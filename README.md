@@ -45,7 +45,9 @@ goes, and anything you remove goes to the Trash, with Undo.
   much of the used space macOS can purge on its own.
 - **Network shares** (SMB and others) are supported. They aren't watched for changes, so a saved scan
   opens instantly and is rescanned in the background.
-- Light and dark mode. No network access, no telemetry.
+- **Updates itself** (Sparkle), and asks before it checks automatically. That update check is the
+  only time Hoardscope goes online: no telemetry.
+- Light and dark mode.
 
 ## Requirements
 
@@ -65,6 +67,12 @@ brew install --cask 7rulnik/hoardscope/hoardscope
 > blocks the first launch. Open it once, then go to **System Settings → Privacy & Security** and
 > click **Open Anyway**. Every release is signed with the same certificate, so Full Disk Access stays
 > granted when you update.
+
+### Updates
+
+Hoardscope updates itself: on its second launch it asks whether to check for updates automatically,
+and **Hoardscope → Check for Updates…** checks right away. Updates are verified with the project's
+signing key before they are installed.
 
 ### Full Disk Access
 
@@ -91,6 +99,7 @@ Other scripts:
 | Script | What it does |
 | --- | --- |
 | `scripts/make-dmg.sh` | Builds `dist/Hoardscope-<version>.dmg` and prints its SHA-256. With `CODESIGN_IDENTITY="Developer ID Application: …"` and `NOTARY_PROFILE=…` it also signs with the hardened runtime, notarizes and staples. |
+| `scripts/make-appcast.sh` | Writes `appcast.xml`, the update feed, for a release DMG (signed with the Sparkle key). |
 | `scripts/make-icon.swift` | Redraws `Support/AppIcon.icns` (and a PNG preview) from vector code. |
 
 `packaging/homebrew/hoardscope.rb` is the Homebrew cask, published in
