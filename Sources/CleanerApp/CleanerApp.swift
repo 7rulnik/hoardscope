@@ -38,6 +38,13 @@ struct CleanerApp: App {
                     .keyboardShortcut(.delete, modifiers: .command)
                     .disabled(model.selectedNode == nil)
             }
+            CommandGroup(before: .toolbar) {
+                Picker("Sort By", selection: Bindable(model).sortOrder) {
+                    Text("Size").tag(SortOrder.size).keyboardShortcut("1", modifiers: [.command, .control])
+                    Text("Name").tag(SortOrder.name).keyboardShortcut("2", modifiers: [.command, .control])
+                }
+                Divider()
+            }
             CommandMenu("Go") {
                 Button("Quick Look") { model.toggleQuickLook() }
                     .keyboardShortcut("y")
@@ -113,6 +120,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, @preconcurrency QLPrev
 ///   --scan <path>         start scanning a folder right away
 ///   --snapshot <png>      save a PNG of the window (after the scan, if any), then quit
 ///   --reveal-largest      (with --scan) select the largest file once the scan is done
+///   --search <text>       (with --scan) search names once the scan is done
 ///   --self-test           drive the real UI on a temporary folder (navigation, Move to Trash), then quit
 enum LaunchOptions {
     @MainActor static func apply(to model: ScanModel) async {
@@ -138,6 +146,7 @@ enum LaunchOptions {
         if args.contains("--reveal-largest"), let tree = model.tree, let file = tree.largestFile(under: tree.root) {
             model.reveal(file)
         }
+        if let query = value("--search") { model.searchText = query }
         guard let snapshot = value("--snapshot") else { return }
         try? await Task.sleep(for: .seconds(1))
         if !snapshotMainWindow(to: snapshot) { FileHandle.standardError.write(Data("snapshot failed\n".utf8)) }

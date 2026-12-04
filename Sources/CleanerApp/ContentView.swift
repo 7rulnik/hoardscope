@@ -11,6 +11,7 @@ struct ContentView: View {
             .navigationTitle(model.target?.name ?? "Cleaner")
             .navigationSubtitle(subtitle)
             .toolbar { toolbar }
+            .searchable(text: $model.searchText, placement: .toolbar, prompt: "Search names")
             .inspector(isPresented: inspectorShown) {
                 LargestFilesView(model: model)
                     .inspectorColumnWidth(min: 260, ideal: 340, max: 520)
@@ -60,9 +61,14 @@ struct ContentView: View {
                     FullDiskAccessNotice(unreadable: tree.stats.unreadable.count)
                     Divider()
                 }
-                ColumnBrowser(model: model, revision: model.revision,
-                              selection: model.selection, highlight: model.highlightLargest)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                if model.searchText.isEmpty {
+                    ColumnBrowser(model: model, revision: model.revision, selection: model.selection,
+                                  highlight: model.highlightLargest, sortOrder: model.sortOrder)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    SearchResultsView(model: model)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
                 Divider()
                 StatusBar(model: model)
             }
@@ -111,6 +117,12 @@ struct ContentView: View {
             .help("Choose what to scan")
         }
         ToolbarItemGroup(placement: .primaryAction) {
+            Picker("Sort", selection: $model.sortOrder) {
+                Label("By Size", systemImage: "chart.bar.xaxis").tag(SortOrder.size)
+                Label("By Name", systemImage: "textformat").tag(SortOrder.name)
+            }
+            .pickerStyle(.segmented)
+            .help("Sort columns by size or by name")
             Button { model.rescan() } label: { Label("Rescan", systemImage: "arrow.clockwise") }
                 .help("Scan again from scratch (the tree already follows changes on disk)")
                 .disabled(model.target == nil || model.phase == .scanning)
@@ -287,6 +299,13 @@ struct StatusBar: View {
                     .lineLimit(1)
                     .truncationMode(.head)
                     .textSelection(.enabled)
+                if let known = tree.knownFolder(id) {
+                    Label(known.title, systemImage: Icons.symbolName(for: known))
+                        .foregroundStyle(Color(nsColor: Icons.color(for: known)))
+                        .lineLimit(1)
+                        .help(known.regenerate)
+                        .layoutPriority(1)
+                }
                 Spacer(minLength: 16)
                 Text(details(tree, id))
                     .monospacedDigit()
@@ -337,6 +356,75 @@ private struct ReclaimableLabel: View {
         case .failed(let message):
             Text("· couldn’t calculate").foregroundStyle(.secondary).help(message)
         }
+    }
+}
+
+// MARK: - Search results
+
+/// Name matches across the whole scan, largest first (or by name), with nested matches folded
+/// into the folder that contains them.
+struct SearchResultsView: View {
+    let model: ScanModel
+
+    struct Row: Identifiable {
+        let id: NodeID
+        let name: String
+        let size: UInt64
+        let location: String
+        let icon: NSImage?
+        let tint: NSColor?
+    }
+
+    var body: some View {
+        let _ = model.revision
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                if let r = model.searchResult {
+                    Text(summary(r)).monospacedDigit()
+                }
+                ProgressView().controlSize(.mini).opacity(model.isSearching ? 1 : 0)
+                Spacer()
+                Text("Return or double-click: show in columns").foregroundStyle(.tertiary)
+            }
+            .font(.callout)
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 12)
+            .frame(height: 30)
+            Divider()
+            // AppKit underneath, like the columns: SwiftUI's Table trips an NSTableView
+            // reentrancy warning when it fills hundreds of rows.
+            SearchResultsTable(model: model, rows: rows, selected: model.selectedNode)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .overlay {
+                if let r = model.searchResult, r.totalMatches == 0 {
+                    ContentUnavailableView.search(text: r.query)
+                }
+            }
+        }
+    }
+
+    private func summary(_ r: SearchResult) -> String {
+        var s = "\(r.totalMatches.formatted()) \(r.totalMatches == 1 ? "match" : "matches") · \(Format.bytes(r.totalBytes))"
+        if r.nestedMatches > 0 { s += " · \(r.nestedMatches.formatted()) more inside them" }
+        if r.totalMatches > r.matches.count { s += " · showing the largest \(r.matches.count)" }
+        return s
+    }
+
+    private var rows: [Row] {
+        guard let tree = model.tree, let result = model.searchResult else { return [] }
+        let rootPath = tree.path(tree.root)
+        var rows = result.matches.filter { !tree.isRemoved($0) }.map { id -> Row in
+            let known = tree.knownFolder(id)
+            let parentPath = tree.parent(id).map(tree.path) ?? ""
+            let location = parentPath == rootPath ? "" : String(parentPath.dropFirst(rootPath.count + 1))
+            return Row(id: id, name: tree.name(id), size: tree.size(id), location: location,
+                       icon: known.flatMap(Icons.symbol) ?? Icons.icon(for: tree.name(id), kind: tree.kind(id)),
+                       tint: known.map(Icons.color))
+        }
+        if model.sortOrder == .name {
+            rows.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        }
+        return rows
     }
 }
 

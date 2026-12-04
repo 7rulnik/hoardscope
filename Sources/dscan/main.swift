@@ -14,12 +14,13 @@ usage: dscan [path] [options]
       --save FILE     write the scan to FILE (timed)
       --load FILE     read a saved scan instead of scanning (timed)
       --watch         print file-system events under path until interrupted
+      --search TEXT   find names containing TEXT (timed), largest first
 """
 
 var path = "."
 var options = ScanOptions()
 var depth = 1, width = 12, top = 20, quiet = false
-var saveFile: String?, loadFile: String?, watch = false
+var saveFile: String?, loadFile: String?, watch = false, searchText: String?
 
 var args = CommandLine.arguments.dropFirst()
 @MainActor func intArg(_ flag: String) -> Int {
@@ -42,6 +43,7 @@ while let arg = args.popFirst() {
     case "--save": saveFile = args.popFirst() ?? { fail("--save needs a file") }()
     case "--load": loadFile = args.popFirst() ?? { fail("--load needs a file") }()
     case "--watch": watch = true
+    case "--search": searchText = args.popFirst() ?? { fail("--search needs text") }()
     case "-h", "--help": print(usage); exit(0)
     default:
         if arg.hasPrefix("-") { fail("unknown option \(arg)") }
@@ -126,6 +128,15 @@ if !s.unreadable.isEmpty {
     print("  unreadable: \(s.unreadable.count.formatted()) (permission denied — Full Disk Access?)")
     for id in s.unreadable.prefix(5) { print("    \(tree.path(id))") }
     if s.unreadable.count > 5 { print("    …") }
+}
+if let searchText {
+    let snapshot = tree.snapshot()
+    _ = snapshot.search(searchText)  // warm up (page in the tables)
+    guard let r = snapshot.search(searchText, limit: top) else { fail("empty search") }
+    print("\nSearch \"\(searchText)\": \(r.totalMatches.formatted()) matches (\(r.nestedMatches.formatted()) more inside them)"
+        + " · \(bytes(r.totalBytes)) · \(r.duration)")
+    for id in r.matches { print("\(pad(bytes(tree.size(id)), 10))  \(tree.path(id))") }
+    exit(0)
 }
 if quiet { exit(0) }
 

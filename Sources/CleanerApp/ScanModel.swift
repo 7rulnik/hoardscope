@@ -61,6 +61,11 @@ struct ScanTarget: Identifiable, Hashable {
     }
 }
 
+/// How columns order their rows.
+enum SortOrder: String, CaseIterable {
+    case size, name
+}
+
 /// Where scans are saved between launches: one LZ4 file per scanned root, in Caches.
 enum ScanStore {
     static let directory: URL = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
@@ -197,6 +202,19 @@ final class ScanModel {
     private(set) var largestFiles: [NodeID] = []
     /// When on, the biggest files of the whole scan are tinted, and folders leading to them flagged.
     var highlightLargest = true
+    /// Name search over the whole scan; results replace the columns while it has text.
+    var searchText = "" {
+        didSet { if searchText != oldValue { scheduleSearch() } }
+    }
+    private(set) var searchResult: SearchResult?
+    private(set) var isSearching = false
+    private var searchTask: Task<Void, Never>?
+    nonisolated static let searchLimit = 500
+
+    /// Column order; remembered across launches.
+    var sortOrder = SortOrder(rawValue: UserDefaults.standard.string(forKey: "sortOrder") ?? "") ?? .size {
+        didSet { UserDefaults.standard.set(sortOrder.rawValue, forKey: "sortOrder") }
+    }
     private(set) var hotFiles: Set<NodeID> = []
     private(set) var hotFolders: Set<NodeID> = []
 
@@ -355,6 +373,7 @@ final class ScanModel {
         stopWatching()
         self.target = target
         tree = nil
+        searchText = ""
         loadedFromCache = false
         contentsAsOf = nil
         revalidationStarted = nil
@@ -730,6 +749,39 @@ final class ScanModel {
         refreshDerived()
         isDirty = true
         saveSoon()
+        if !searchText.isEmpty { scheduleSearch() }  // keep results current (deleted items drop out)
+    }
+
+    // MARK: Search
+
+    /// Searches a snapshot of the tree off the main thread (~20 ms for 6M entries), after a short
+    /// pause so fast typing doesn't queue up searches.
+    private func scheduleSearch() {
+        searchTask?.cancel()
+        let query = searchText.trimmingCharacters(in: .whitespaces)
+        guard let tree, !query.isEmpty else {
+            searchResult = nil
+            isSearching = false
+            return
+        }
+        isSearching = true
+        searchTask = Task {
+            try? await Task.sleep(for: .milliseconds(80))
+            guard !Task.isCancelled else { return }
+            let snapshot = tree.snapshot()
+            let result = await Task.detached(priority: .userInitiated) {
+                snapshot.search(query, limit: Self.searchLimit)
+            }.value
+            guard !Task.isCancelled, self.tree === tree else { return }
+            searchResult = result
+            isSearching = false
+        }
+    }
+
+    /// Leaves search and shows `id` in the columns.
+    func showInColumns(_ id: NodeID) {
+        searchText = ""
+        reveal(id)
     }
 
     // MARK: Space freed by deleting

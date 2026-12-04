@@ -24,6 +24,41 @@ enum Format {
 @MainActor enum Icons {
     private static var cache: [String: NSImage] = [:]
 
+    /// Well-known regenerable folders: the symbol says what it is, the color whose it is.
+    static func symbolName(for known: KnownFolder) -> String {
+        switch known.kind {
+        case .dependencies: "shippingbox.fill"
+        case .buildOutput: "hammer.fill"
+        case .cache: "archivebox.fill"
+        case .trash: "trash.fill"
+        }
+    }
+
+    static func symbol(for known: KnownFolder) -> NSImage? {
+        let name = symbolName(for: known)
+        if let cached = cache["symbol." + name] { return cached }
+        let image = NSImage(systemSymbolName: name, accessibilityDescription: known.title)?
+            .withSymbolConfiguration(.init(pointSize: 12, weight: .medium))
+        cache["symbol." + name] = image
+        return image
+    }
+
+    static func color(for known: KnownFolder) -> NSColor {
+        switch known.ecosystem {
+        case .node: NSColor(srgbRed: 0.33, green: 0.63, blue: 0.29, alpha: 1)
+        case .rust: NSColor(srgbRed: 0.81, green: 0.29, blue: 0.17, alpha: 1)
+        case .swift: .systemOrange
+        case .xcode, .cocoapods: .systemBlue
+        case .python: NSColor(srgbRed: 0.22, green: 0.47, blue: 0.70, alpha: 1)
+        case .jvm: .systemTeal
+        case .go: .systemCyan
+        case .elixir, .haskell, .dotnet, .terraform: .systemPurple
+        case .zig: .systemYellow
+        case .cmake: .systemGreen
+        case .macOS, .generic: .secondaryLabelColor
+        }
+    }
+
     static func icon(for name: String, kind: NodeKind) -> NSImage {
         let ext = (name as NSString).pathExtension.lowercased()
         let key: String

@@ -11,13 +11,14 @@ struct ColumnBrowser: NSViewControllerRepresentable {
     let revision: Int
     let selection: [NodeID]
     let highlight: Bool
+    let sortOrder: SortOrder
 
     func makeNSViewController(context: Context) -> ColumnBrowserController {
         ColumnBrowserController(model: model)
     }
 
     func updateNSViewController(_ controller: ColumnBrowserController, context: Context) {
-        controller.sync(revision: revision, selection: selection, highlight: highlight)
+        controller.sync(revision: revision, selection: selection, highlight: highlight, sortOrder: sortOrder)
     }
 
     /// Fill whatever space SwiftUI offers; the Auto Layout fitting size of a scroll view is ~0.
@@ -35,6 +36,7 @@ final class ColumnBrowserController: NSViewController {
     private let document = FlippedView()
     private var columns: [BrowserColumn] = []
     private var revision = -1
+    private(set) var sortOrder = SortOrder.size
     private var laidOutWidth: CGFloat = 0
     private(set) var highlight = true
 
@@ -79,15 +81,17 @@ final class ColumnBrowserController: NSViewController {
     }
 
     /// Brings the columns in line with the model: column *i* lists the *i*-th folder of the selection path.
-    func sync(revision newRevision: Int, selection: [NodeID], highlight newHighlight: Bool) {
+    func sync(revision newRevision: Int, selection: [NodeID], highlight newHighlight: Bool, sortOrder newOrder: SortOrder) {
         guard let tree = model.tree else {
             columns.forEach { $0.container.removeFromSuperview() }
             columns = []
             return
         }
         let treeOrHighlightChanged = newRevision != revision || newHighlight != highlight
+        let orderChanged = newOrder != sortOrder
         revision = newRevision
         highlight = newHighlight
+        sortOrder = newOrder
 
         let folders = selection.filter(tree.isDirectory)  // only the last element can be a file
         let hadColumns = columns.count
@@ -97,7 +101,7 @@ final class ColumnBrowserController: NSViewController {
                 columns.append(column)
                 document.addSubview(column.container)
                 column.show(folder, in: tree)
-            } else if columns[i].folder != folder {
+            } else if columns[i].folder != folder || orderChanged {
                 columns[i].show(folder, in: tree)
             } else if treeOrHighlightChanged {
                 columns[i].update(in: tree)
@@ -125,7 +129,8 @@ final class ColumnBrowserController: NSViewController {
 
     /// → / double-click: step into the selected folder.
     func moveRight(from column: BrowserColumn) {
-        sync(revision: model.revision, selection: model.selection, highlight: model.highlightLargest)
+        sync(revision: model.revision, selection: model.selection, highlight: model.highlightLargest,
+             sortOrder: model.sortOrder)
         let next = column.index + 1
         guard next < columns.count, columns[next].rowCount > 0 else { return }
         view.window?.makeFirstResponder(columns[next].tableView)
@@ -151,15 +156,14 @@ final class BrowserColumn: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     let tableView = ColumnTableView()
     private(set) var folder: NodeID?
     private var tree: FileTree?
-    private var children: FileTree.Children?
-    /// The rows as last loaded, to tell whether a tree change altered this column's list.
+    /// The rows, in display order: the tree's size order, or sorted by name.
     private var rowIDs: [NodeID] = []
     private var folderSize: UInt64 = 0
     private var isSyncing = false
     private unowned let controller: ColumnBrowserController
 
-    var rowCount: Int { children?.count ?? 0 }
-    func child(at row: Int) -> NodeID? { children.flatMap { row < $0.count ? $0[row] : nil } }
+    var rowCount: Int { rowIDs.count }
+    func child(at row: Int) -> NodeID? { row >= 0 && row < rowIDs.count ? rowIDs[row] : nil }
 
     init(index: Int, controller: ColumnBrowserController) {
         self.index = index
@@ -214,8 +218,7 @@ final class BrowserColumn: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     func show(_ folder: NodeID, in tree: FileTree) {
         self.folder = folder
         self.tree = tree
-        children = tree.children(folder)
-        rowIDs = Array(children!)
+        rowIDs = Self.rows(of: folder, in: tree, order: controller.sortOrder)
         folderSize = tree.size(folder)
         isSyncing = true
         tableView.reloadData()
@@ -228,11 +231,29 @@ final class BrowserColumn: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     func update(in tree: FileTree) {
         guard let folder else { return }
         let fresh = tree.children(folder)
-        guard fresh.count == rowIDs.count, fresh.elementsEqual(rowIDs) else { return show(folder, in: tree) }
-        children = fresh
+        let unchanged: Bool
+        switch controller.sortOrder {
+        case .size: unchanged = fresh.count == rowIDs.count && fresh.elementsEqual(rowIDs)
+        // Name order only changes when entries come or go (a node's name never changes).
+        case .name: unchanged = fresh.count == rowIDs.count && Set(fresh) == Set(rowIDs)
+        }
+        guard unchanged else { return show(folder, in: tree) }
         folderSize = tree.size(folder)
         tableView.enumerateAvailableRowViews { rowView, row in
             if let cell = rowView.view(atColumn: 0) as? RowView { configure(cell, row: row) }
+        }
+    }
+
+    /// Finder-like name order: case-insensitive, numbers compared by value ("file2" before "file10").
+    static func rows(of folder: NodeID, in tree: FileTree, order: SortOrder) -> [NodeID] {
+        let children = tree.children(folder)
+        switch order {
+        case .size:
+            return Array(children)
+        case .name:
+            return children.map { ($0, tree.name($0)) }
+                .sorted { $0.1.localizedStandardCompare($1.1) == .orderedAscending }
+                .map(\.0)
         }
     }
 
@@ -247,7 +268,7 @@ final class BrowserColumn: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     func setSelected(_ id: NodeID?) {
         isSyncing = true
         defer { isSyncing = false }
-        guard let id, let row = children?.firstIndex(of: id) else {
+        guard let id, let row = rowIDs.firstIndex(of: id) else {
             tableView.deselectAll(nil)
             return
         }
@@ -264,6 +285,12 @@ final class BrowserColumn: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         let cell = tableView.makeView(withIdentifier: RowView.identifier, owner: nil) as? RowView ?? RowView()
         configure(cell, row: row)
         return cell
+    }
+
+    /// Type-to-select: typing a name jumps to it.
+    func tableView(_ tableView: NSTableView, typeSelectStringFor tableColumn: NSTableColumn?, row: Int) -> String? {
+        guard let tree, let id = child(at: row) else { return nil }
+        return tree.name(id)
     }
 
     func tableViewSelectionDidChange(_ notification: Notification) {
@@ -328,12 +355,14 @@ final class ColumnTableView: NSTableView {
     var onLeft: (() -> Void)?
     var onRight: (() -> Void)?
     var onSpace: (() -> Void)?
+    var onReturn: (() -> Void)?
 
     override func keyDown(with event: NSEvent) {
         switch event.keyCode {
         case 123: onLeft?()   // ←
         case 124: onRight?()  // →
         case 49 where event.modifierFlags.isDisjoint(with: [.command, .control, .option]): onSpace?()  // Space
+        case 36 where onReturn != nil, 76 where onReturn != nil: onReturn?()  // Return, Enter
         default: super.keyDown(with: event)
         }
     }
@@ -428,7 +457,14 @@ final class RowView: NSTableCellView {
         let flags = tree.flags(id)
         name.stringValue = tree.name(id)
         size.stringValue = Format.bytes(bytes)
-        icon.image = Icons.icon(for: tree.name(id), kind: tree.kind(id))
+        let known = isDirectory ? tree.knownFolder(id) : nil
+        if let known {
+            icon.image = Icons.symbol(for: known)
+            icon.contentTintColor = Icons.color(for: known)
+        } else {
+            icon.image = Icons.icon(for: tree.name(id), kind: tree.kind(id))
+            icon.contentTintColor = nil
+        }
         chevron.isHidden = !isDirectory
         let newFraction = parentSize > 0 ? CGFloat(Double(bytes) / Double(parentSize)) : 0
         if newFraction != fraction {
@@ -452,7 +488,8 @@ final class RowView: NSTableCellView {
             : flags.contains(.dataless) ? "In iCloud, not stored on this Mac"
             : flags.contains(.mountPoint) ? "Another volume is mounted here (not scanned)"
             : flags.contains(.firmlink) ? "Firmlink — its contents are counted where they really live"
-            : hotFolder ? "Contains some of the largest files" : nil
+            : known.map { "\($0.title). \($0.regenerate)" }
+            ?? (hotFolder ? "Contains some of the largest files" : nil)
         if tip != toolTip { toolTip = tip }
         applyColors()
     }

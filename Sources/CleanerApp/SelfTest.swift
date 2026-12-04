@@ -6,10 +6,19 @@ import Quartz
 /// using the real window, table views and key events. Run with `Cleaner --self-test`.
 @MainActor enum SelfTest {
     static func run(model: ScanModel) async -> Bool {
-        var failures = 0
+        var failures = 0, skipped = 0
         func check(_ ok: Bool, _ what: String) {
             print(ok ? "  ✔ \(what)" : "  ✘ \(what)")
             if !ok { failures += 1 }
+        }
+        /// Some checks need a window that is really on screen and active: with the screen locked or
+        /// another app in front, panels can't animate and tables don't lay out rows.
+        func windowIsLive() -> Bool {
+            NSApp.isActive && NSApp.windows.contains { $0.isVisible && $0.occlusionState.contains(.visible) }
+        }
+        func skip(_ what: String) {
+            print("  – skipped: \(what) (needs an active, visible window; screen locked or another app in front?)")
+            skipped += 1
         }
         func settle() async { try? await Task.sleep(for: .milliseconds(250)) }
         func waitFor(_ condition: () -> Bool) async {
@@ -53,7 +62,7 @@ import Quartz
         func tables() -> [ColumnTableView] {
             var found: [ColumnTableView] = []
             func walk(_ v: NSView) {
-                if let t = v as? ColumnTableView { found.append(t) }
+                if let t = v as? ColumnTableView, t.identifier != SearchResultsController.tableIdentifier { found.append(t) }
                 v.subviews.forEach(walk)
             }
             NSApp.windows.compactMap(\.contentView).forEach(walk)
@@ -68,6 +77,7 @@ import Quartz
             case 124: 0xF703
             case 125: 0xF701
             case 126: 0xF700
+            case 36: 0x0D
             default: 0x20
             }
             let chars = String(UnicodeScalar(scalar)!)
@@ -98,19 +108,23 @@ import Quartz
         check(tables()[0].window?.firstResponder === tables()[0], "← moves focus back")
 
         // Quick Look shows the selected file and follows the selection; Space toggles it.
-        tables()[1].selectRowIndexes([0], byExtendingSelection: false)  // big.bin
-        await settle()
-        model.toggleQuickLook()
-        await settle()
-        let panel = QLPreviewPanel.shared()!
-        func previewing() -> String? { (panel.currentPreviewItem as? NSURL)?.lastPathComponent }
-        check(panel.isVisible && previewing() == "big.bin", "Quick Look opens on the selection (\(previewing() ?? "nothing"))")
-        key(125, to: tables()[1])  // ↓
-        await waitFor { previewing() == "small.bin" }
-        check(previewing() == "small.bin", "Quick Look follows ↓ to small.bin")
-        key(49, to: tables()[1])  // Space
-        await settle()
-        check(!panel.isVisible, "Space closes Quick Look")
+        if windowIsLive() {
+            tables()[1].selectRowIndexes([0], byExtendingSelection: false)  // big.bin
+            await settle()
+            model.toggleQuickLook()
+            await settle()
+            let panel = QLPreviewPanel.shared()!
+            func previewing() -> String? { (panel.currentPreviewItem as? NSURL)?.lastPathComponent }
+            check(panel.isVisible && previewing() == "big.bin", "Quick Look opens on the selection (\(previewing() ?? "nothing"))")
+            key(125, to: tables()[1])  // ↓
+            await waitFor { previewing() == "small.bin" }
+            check(previewing() == "small.bin", "Quick Look follows ↓ to small.bin")
+            key(49, to: tables()[1])  // Space
+            await settle()
+            check(!panel.isVisible, "Space closes Quick Look")
+        } else {
+            skip("Quick Look opens, follows ↓, Space closes it")
+        }
         tables()[0].window?.makeKeyAndOrderFront(nil)
         tables()[0].selectRowIndexes([0], byExtendingSelection: false)
         model.select(Array(model.selection.prefix(2)))  // back to just dirA selected
@@ -186,13 +200,56 @@ import Quartz
         if let many = tree.children(tree.root).first(where: { tree.name($0) == "many" }) {
             model.reveal(many)
             await settle()
-            if let column = tables().last, let inner = column.enclosingScrollView {
+            if !windowIsLive() {
+                skip("vertical scroll inside a long column")
+            } else if let column = tables().last, let inner = column.enclosingScrollView {
                 let cg = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: -200, wheel2: 0, wheel3: 0)!
                 inner.scrollWheel(with: NSEvent(cgEvent: cg)!)
                 await settle()
                 check(column.numberOfRows == 80 && inner.contentView.bounds.origin.y > 0,
                       "vertical scroll still scrolls inside a long column (y = \(inner.contentView.bounds.origin.y))")
             }
+        }
+
+        // Sorting by name and back; the selection survives. (The preference is restored after.)
+        let savedOrder = model.sortOrder
+        if let dirA = tree.node(atPath: tree.rootPath + "/dirA") {
+            model.select(tree.ancestry(dirA))
+            model.sortOrder = .name
+            await settle()
+            let byName = names(tables()[0])
+            check(byName == byName.sorted { $0.localizedStandardCompare($1) == .orderedAscending } && byName.count > 2,
+                  "sorted by name: \(byName)")
+            check(tables()[0].selectedRow >= 0 && byName[tables()[0].selectedRow] == "dirA", "…selection kept")
+            model.sortOrder = .size
+            await settle()
+            let sizes = tree.children(tree.root).map(tree.name)
+            check(names(tables()[0]) == sizes, "back to size order")
+        }
+        model.sortOrder = savedOrder
+
+        // Search: results replace the columns; double-click (showInColumns) jumps to the match.
+        model.searchText = "leaf"
+        await waitFor { model.searchResult?.query == "leaf" }
+        let found = model.searchResult?.matches.map(tree.name) ?? []
+        check(found == ["leaf.bin"] && tables().isEmpty, "search finds leaf.bin and replaces the columns: \(found)")
+        var resultsTable: NSTableView?
+        func findResults(_ v: NSView) {
+            if let t = v as? NSTableView, t.identifier == SearchResultsController.tableIdentifier { resultsTable = t }
+            v.subviews.forEach(findResults)
+        }
+        NSApp.windows.compactMap(\.contentView).forEach(findResults)
+        if let leaf = model.searchResult?.matches.first, let results = resultsTable {
+            check(results.numberOfRows == 1, "results list shows the match")
+            results.selectRowIndexes([0], byExtendingSelection: false)
+            await settle()
+            check(model.selectedNode == leaf, "selecting a result selects that item (status bar, ⌘⌫, Quick Look)")
+            key(36, to: results)  // Return
+            await settle()
+            check(model.searchText.isEmpty && model.selectedNode == leaf && tables().count == 6,
+                  "Return shows the result in the columns")
+        } else {
+            check(false, "results list present")
         }
 
         // "What would deleting free?" counts a clone pair once, not twice.
@@ -295,7 +352,8 @@ import Quartz
         trashed.forEach { try? fm.removeItem(at: $0) }
         check(!trashed.isEmpty && trashed.allSatisfy { !fm.fileExists(atPath: $0.path) }, "test items removed from the Trash again")
 
-        print(failures == 0 ? "PASS" : "FAIL (\(failures))")
+        let skippedNote = skipped > 0 ? " (\(skipped) skipped)" : ""
+        print(failures == 0 ? "PASS\(skippedNote)" : "FAIL (\(failures))\(skippedNote)")
         return failures == 0
     }
 }

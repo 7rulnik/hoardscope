@@ -314,6 +314,7 @@ struct TopK {
     init(limit: Int) { self.limit = limit; items.reserveCapacity(limit + 1) }
 
     mutating func offer(_ index: Int32, size: UInt64) {
+        guard limit > 0 else { return }
         if items.count == limit, size <= items[0].size { return }
         let pos = items.partitioningIndex { $0.size >= size }
         items.insert((index, size), at: pos)
