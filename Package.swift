@@ -2,17 +2,17 @@
 import PackageDescription
 
 let package = Package(
-    name: "Cleaner",
+    name: "Hoardscope",
     platforms: [.macOS(.v15)],
     products: [
         .library(name: "DiskScan", targets: ["DiskScan"]),
         .executable(name: "dscan", targets: ["dscan"]),
-        .executable(name: "Cleaner", targets: ["Cleaner"]),
+        .executable(name: "Hoardscope", targets: ["Hoardscope"]),
     ],
     targets: [
         .target(name: "DiskScan"),
         .executableTarget(name: "dscan", dependencies: ["DiskScan"]),
-        .executableTarget(name: "Cleaner", dependencies: ["DiskScan"], path: "Sources/CleanerApp"),
+        .executableTarget(name: "Hoardscope", dependencies: ["DiskScan"], path: "Sources/Hoardscope"),
         .testTarget(name: "DiskScanTests", dependencies: ["DiskScan"]),
     ]
 )

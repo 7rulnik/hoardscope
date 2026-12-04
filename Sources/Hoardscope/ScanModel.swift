@@ -15,6 +15,8 @@ struct ScanTarget: Identifiable, Hashable {
     /// On a network share. Changes made on the server (or by other computers) produce no
     /// file-system events on this Mac, so such scans can't be kept up to date by watching.
     var isNetwork = false
+    /// Always on the start screen (drives, Home), so it never takes a recent-folders slot.
+    var isPinned = false
     var id: String { path }
 
     static let networkImage = "externaldrive.connected.to.line.below"
@@ -46,16 +48,16 @@ struct ScanTarget: Identifiable, Hashable {
                 // The startup disk's writable content lives on the Data volume. Scanning it directly
                 // skips the sealed system volume and avoids double counting through firmlinks.
                 let path = FileManager.default.fileExists(atPath: dataVolume) ? dataVolume : "/"
-                volumes.insert(ScanTarget(name: v.volumeName ?? "Macintosh HD", path: path,
-                                          systemImage: "internaldrive", usedBytes: used, totalBytes: total), at: 0)
+                volumes.insert(ScanTarget(name: v.volumeName ?? "Macintosh HD", path: path, systemImage: "internaldrive",
+                                          usedBytes: used, totalBytes: total, isPinned: true), at: 0)
             } else {
                 let network = v.volumeIsLocal == false
                 let image = network ? networkImage : v.volumeIsInternal == true ? "internaldrive" : "externaldrive"
-                volumes.append(ScanTarget(name: v.volumeName ?? url.lastPathComponent, path: url.path,
-                                          systemImage: image, usedBytes: used, totalBytes: total, isNetwork: network))
+                volumes.append(ScanTarget(name: v.volumeName ?? url.lastPathComponent, path: url.path, systemImage: image,
+                                          usedBytes: used, totalBytes: total, isNetwork: network, isPinned: true))
             }
         }
-        let home = ScanTarget(name: "Home", path: NSHomeDirectory(), systemImage: "house")
+        let home = ScanTarget(name: "Home", path: NSHomeDirectory(), systemImage: "house", isPinned: true)
         volumes.insert(home, at: min(1, volumes.count))
         return volumes
     }
@@ -68,9 +70,32 @@ enum SortOrder: String, CaseIterable {
 
 /// Where scans are saved between launches: one LZ4 file per scanned root, in Caches.
 enum ScanStore {
-    static let directory: URL = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-        .appendingPathComponent(Bundle.main.bundleIdentifier ?? "Cleaner", isDirectory: true)
-        .appendingPathComponent("Scans", isDirectory: true)
+    /// The self-test points the store at a scratch folder so it never touches real saved scans.
+    nonisolated(unsafe) static var directoryOverride: URL?
+    static var directory: URL { directoryOverride ?? defaultDirectory }
+    private static let defaultDirectory: URL = {
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        let directory = caches.appendingPathComponent(Bundle.main.bundleIdentifier ?? "Hoardscope", isDirectory: true)
+            .appendingPathComponent("Scans", isDirectory: true)
+        migrateFromCleaner(caches: caches, to: directory)
+        return directory
+    }()
+    static let fileExtension = "scan"
+
+    /// The app used to be called Cleaner (bundle id local.cleaner.Cleaner, files *.cleanerscan): move
+    /// its saved scans and recent list over once, so they keep opening instantly.
+    private static func migrateFromCleaner(caches: URL, to directory: URL) {
+        let fm = FileManager.default
+        let legacy = caches.appendingPathComponent("local.cleaner.Cleaner/Scans", isDirectory: true)
+        guard !fm.fileExists(atPath: directory.path), fm.fileExists(atPath: legacy.path) else { return }
+        try? fm.createDirectory(at: directory.deletingLastPathComponent(), withIntermediateDirectories: true)
+        guard (try? fm.moveItem(at: legacy, to: directory)) != nil else { return }
+        for name in (try? fm.contentsOfDirectory(atPath: directory.path)) ?? [] where name.hasSuffix(".cleanerscan") {
+            let from = directory.appendingPathComponent(name)
+            let to = from.deletingPathExtension().appendingPathExtension(fileExtension)
+            try? fm.moveItem(at: from, to: to)
+        }
+    }
 
     /// Same spelling the scanner uses for its root (symlinks resolved).
     static func canonical(_ path: String) -> String {
@@ -81,7 +106,7 @@ enum ScanStore {
 
     static func url(forRoot rootPath: String) -> URL {
         let digest = SHA256.hash(data: Data(rootPath.utf8)).prefix(12).map { String(format: "%02x", $0) }.joined()
-        return directory.appendingPathComponent("\(digest).cleanerscan")
+        return directory.appendingPathComponent("\(digest).\(fileExtension)")
     }
 
     static func savedDate(forTarget path: String) -> Date? {
@@ -119,9 +144,19 @@ enum RecentScans {
     }
 
     static func record(_ target: ScanTarget) {
+        guard !target.isPinned else { return }
         var entries = load().filter { $0.path != target.path }
         entries.insert(Entry(path: target.path, name: target.name, lastOpened: Date()), at: 0)
-        save(Array(entries.prefix(limit)))
+        let kept = Array(entries.prefix(limit))
+        save(kept)
+        // A folder that drops off the list takes its saved scan along, so saved scans stay bounded.
+        // Never one still in use: a kept entry, or a drive shown on the start screen.
+        let evicted = entries.dropFirst(limit)
+        guard !evicted.isEmpty else { return }
+        let inUse = Set((kept.map(\.path) + ScanTarget.available().map(\.path)).map(ScanStore.canonical))
+        for entry in evicted where !inUse.contains(ScanStore.canonical(entry.path)) {
+            try? FileManager.default.removeItem(at: ScanStore.url(forRoot: ScanStore.canonical(entry.path)))
+        }
     }
 
     /// Drops the folder from the list and deletes its saved scan.

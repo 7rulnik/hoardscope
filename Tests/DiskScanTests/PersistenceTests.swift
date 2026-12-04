@@ -23,7 +23,7 @@ import Testing
         tree.refresh(try #require(tree.node(at: "a")))
         tree.eventID = 4242
 
-        let url = URL(fileURLWithPath: fx.root + "/../\(UUID().uuidString).cleanerscan")
+        let url = URL(fileURLWithPath: fx.root + "/../\(UUID().uuidString).scan")
         defer { try? FileManager.default.removeItem(at: url) }
         try tree.write(to: url)
         let loaded = try FileTree.read(from: url)
@@ -48,8 +48,8 @@ import Testing
 
     @Test func rejectsForeignFiles() throws {
         let fx = try Fixture()
-        try fx.file("junk.cleanerscan", bytes: 1_000)
-        #expect(throws: (any Error).self) { try FileTree.read(from: URL(fileURLWithPath: fx.root + "/junk.cleanerscan")) }
+        try fx.file("junk.scan", bytes: 1_000)
+        #expect(throws: (any Error).self) { try FileTree.read(from: URL(fileURLWithPath: fx.root + "/junk.scan")) }
     }
 }
 

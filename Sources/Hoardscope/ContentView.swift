@@ -8,7 +8,7 @@ struct ContentView: View {
 
     var body: some View {
         content
-            .navigationTitle(model.target?.name ?? "Cleaner")
+            .navigationTitle(model.target?.name ?? "Hoardscope")
             .navigationSubtitle(subtitle)
             .toolbar { toolbar }
             .searchable(text: $model.searchText, placement: .toolbar,
@@ -177,7 +177,7 @@ struct StartView: View {
     private var content: some View {
         VStack(spacing: 18) {
             VStack(spacing: 4) {
-                Text("What should Cleaner look at?")
+                Text("What should Hoardscope look at?")
                     .font(.title2.weight(.semibold))
                 Text("One scan, then browse instantly — sizes are kept in memory.")
                     .foregroundStyle(.secondary)
@@ -330,7 +330,7 @@ struct FullDiskAccessNotice: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text(unreadable.map { "\($0.formatted()) folders couldn’t be read" } ?? "Full Disk Access is off")
                     .font(.headline)
-                Text("macOS hides parts of Library (Mail, Messages, Safari, other apps’ data) unless Cleaner has Full Disk Access, so totals can be incomplete. Grant it in Privacy & Security, then rescan.")
+                Text("macOS hides parts of Library (Mail, Messages, Safari, other apps’ data) unless Hoardscope has Full Disk Access, so totals can be incomplete. Grant it in Privacy & Security, then rescan.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)

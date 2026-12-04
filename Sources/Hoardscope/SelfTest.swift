@@ -3,7 +3,7 @@ import DiskScan
 import Quartz
 
 /// End-to-end check of the column browser and Move to Trash against a throwaway folder,
-/// using the real window, table views and key events. Run with `Cleaner --self-test`.
+/// using the real window, table views and key events. Run with `Hoardscope --self-test`.
 @MainActor enum SelfTest {
     static func run(model: ScanModel) async -> Bool {
         var failures = 0, skipped = 0
@@ -26,7 +26,14 @@ import Quartz
         }
 
         let fm = FileManager.default
-        let root = fm.temporaryDirectory.appendingPathComponent("cleaner-selftest-\(UUID().uuidString)")
+        // Everything this test saves (scans, recent folders) goes to a scratch store, never the real one.
+        let scratchStore = fm.temporaryDirectory.appendingPathComponent("hoardscope-selftest-store-\(UUID().uuidString)")
+        ScanStore.directoryOverride = scratchStore
+        defer {
+            ScanStore.directoryOverride = nil
+            try? fm.removeItem(at: scratchStore)
+        }
+        let root = fm.temporaryDirectory.appendingPathComponent("hoardscope-selftest-\(UUID().uuidString)")
         func file(_ path: String, _ bytes: Int) throws {
             let url = root.appendingPathComponent(path)
             try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -377,6 +384,32 @@ import Quartz
               "the rescan keeps the selection where it was: \(after)")
         check(model.contentsAsOf.map { Date().timeIntervalSince($0) < 30 } == true, "…which updates its \"as of\" time")
         await model.closeScan()
+
+        // The recent list keeps 10 folders; one that drops off takes its saved scan along. Drives
+        // don't take slots. (In a scratch store: real saved scans are never touched.)
+        let store = fm.temporaryDirectory.appendingPathComponent("hoardscope-store-\(UUID().uuidString)")
+        try? fm.createDirectory(at: store, withIntermediateDirectories: true)
+        let outerStore = ScanStore.directoryOverride
+        ScanStore.directoryOverride = store
+        var folders: [ScanTarget] = []
+        for i in 0 ..< 11 {
+            let dir = root.appendingPathComponent("recent-\(i)")
+            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            fm.createFile(atPath: ScanStore.url(forRoot: ScanStore.canonical(dir.path)).path, contents: Data())
+            let target = ScanTarget.folder(dir)
+            folders.append(target)
+            RecentScans.record(target)
+        }
+        func savedScanExists(_ t: ScanTarget) -> Bool {
+            fm.fileExists(atPath: ScanStore.url(forRoot: ScanStore.canonical(t.path)).path)
+        }
+        check(RecentScans.load().count == RecentScans.limit && !savedScanExists(folders[0]) && savedScanExists(folders[10]),
+              "the 11th recent folder evicts the oldest and deletes its saved scan")
+        RecentScans.record(ScanTarget(name: "drive", path: root.path, systemImage: "internaldrive", isPinned: true))
+        check(RecentScans.load().first?.path == folders[10].path && savedScanExists(folders[1]),
+              "drives don't take recent slots")
+        ScanStore.directoryOverride = outerStore
+        try? fm.removeItem(at: store)
 
         // Recent folders: what was opened is listed, and opening a chosen folder again (as
         // Choose Folder… does) uses its saved scan instead of rescanning.

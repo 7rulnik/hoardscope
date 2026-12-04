@@ -1,0 +1,114 @@
+# Hoardscope
+
+A disk space analyzer for macOS. It scans a drive or folder once, keeps every size in memory, and then
+lets you browse the whole tree in Finder-style columns with no waiting. Folders are sorted by size and
+the largest files are always in view, so you can find what is eating your disk in seconds.
+
+Hoardscope only analyzes. It doesn't run cleanup rules or delete anything on its own: you decide what
+goes, and anything you remove goes to the Trash, with Undo.
+
+## Features
+
+- **Fast scans.** It reads directories in bulk (`getattrlistbulk`) on several threads. A startup disk
+  with 6 million entries takes about 25 seconds, and 1.8 million files take about 3.5 seconds, roughly
+  5× faster than `du`.
+- **Instant browsing.** Columns sorted by size (or name), with relative size bars. The hottest path is
+  marked, and a **Largest Files** sidebar lists the biggest files anywhere in the scan.
+- **Saved scans.** Reopening a drive or folder shows the last scan instantly. Changes made since then
+  are picked up from the file-system event log (FSEvents) and only the folders that changed are
+  rescanned. While a scan is open, it keeps itself up to date the same way.
+- **Regenerable space.** `node_modules`, Rust `target`, Swift `.build`, Gradle and Xcode build output,
+  package-manager caches and more are flagged with icons. A **Regenerable** filter shows only those
+  folders, with totals per kind. Generic names such as `build` or `target` count only next to their
+  tool's project file, and nothing inside installed apps or frameworks counts.
+- **Search.** Finds names across millions of entries as you type.
+- **What would deleting free?** Shows the space actually freed: APFS clones and hard links shared with
+  files outside the selection are not counted.
+- **Move to Trash with Undo**, Quick Look (⌘Y), Reveal in Finder, Copy Path.
+- **Network shares** (SMB and others) are supported. They aren't watched for changes, so a saved scan
+  opens instantly and is rescanned in the background.
+- Light and dark mode. No network access, no telemetry.
+
+## Requirements
+
+macOS 15 (Sequoia) or later. Building from source needs Xcode 26 or a Swift 6.2 toolchain.
+
+## Install
+
+Releases come as a DMG (open it and drag Hoardscope to Applications) or through Homebrew:
+
+```sh
+brew install --cask v7rulnik/tap/hoardscope
+```
+
+> [!NOTE]
+> Builds that aren't signed with an Apple Developer ID and notarized are blocked by Gatekeeper on
+> first launch. To allow one, open **System Settings → Privacy & Security** and click **Open Anyway**.
+
+### Full Disk Access
+
+macOS hides parts of `~/Library` (Mail, Messages, Safari and other apps' data) from apps without Full
+Disk Access, so a scan of your home folder or startup disk comes out smaller than reality. Hoardscope
+tells you when that is the case. To see everything, add Hoardscope in **System Settings → Privacy &
+Security → Full Disk Access**, then rescan.
+
+## Build from source
+
+```sh
+scripts/make-signing-cert.sh   # once: a local code-signing certificate (see below)
+scripts/bundle.sh              # builds .build/Hoardscope.app
+open .build/Hoardscope.app
+```
+
+macOS ties Full Disk Access to an app's code signature. Without a certificate, `bundle.sh` signs ad
+hoc, which gives each build a new identity, so the permission is lost on every rebuild.
+`make-signing-cert.sh` creates a self-signed certificate in your login keychain that is used only for
+your own builds. With it, each build keeps the same identity and the permission stays granted.
+
+Other scripts:
+
+| Script | What it does |
+| --- | --- |
+| `scripts/make-dmg.sh` | Builds `dist/Hoardscope-<version>.dmg` and prints its SHA-256. With `CODESIGN_IDENTITY="Developer ID Application: …"` and `NOTARY_PROFILE=…` it also signs with the hardened runtime, notarizes and staples. |
+| `scripts/make-icon.swift` | Redraws `Support/AppIcon.icns` (and a PNG preview) from vector code. |
+
+`packaging/homebrew/hoardscope.rb` is the Homebrew cask template for a tap.
+
+### Tests
+
+```sh
+swift test                                            # scanner, persistence, refresh, watcher, search
+.build/Hoardscope.app/Contents/MacOS/Hoardscope --self-test
+```
+
+The self-test drives the real UI against a temporary folder: navigation, sorting, search, the
+Regenerable filter, Move to Trash and Undo, the recent-folders list. It takes over the window for
+about 40 seconds, uses its own scratch storage, and never touches your saved scans.
+
+## Command-line tool
+
+`dscan` exposes the same engine in the terminal:
+
+```sh
+swift run -c release dscan ~/projects --depth 2 --top 10
+swift run -c release dscan ~ --regenerable
+swift run -c release dscan / --save /tmp/disk.scan    # then: --load /tmp/disk.scan --search node_modules
+```
+
+Run `dscan --help` for every option.
+
+## How it works
+
+- `Sources/DiskScan` is the engine: the scanner, a compact in-memory tree (flat arrays, about 48 bytes
+  per entry), saved scans (LZ4-compressed), FSEvents-driven refresh, search, the regenerable-folder
+  rules, and the reclaimable-space estimate.
+- `Sources/Hoardscope` is the app: SwiftUI, with AppKit table views for the columns.
+- Saved scans live in `~/Library/Caches/io.github.v7rulnik.Hoardscope/Scans`. Up to ten recent folders
+  are kept. A folder that drops off the list takes its saved scan with it.
+
+The list of regenerable folders was cross-checked against [Mole](https://github.com/tw93/Mole)'s
+cleanup rules. Only facts about which tools produce which folders were used; no code was copied.
+
+## License
+
+[MIT](LICENSE)

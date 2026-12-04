@@ -3,12 +3,12 @@ import Quartz
 import SwiftUI
 
 @main
-struct CleanerApp: App {
+struct HoardscopeApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     private var model: ScanModel { appDelegate.model }
 
     var body: some Scene {
-        Window("Cleaner", id: "main") {
+        Window("Hoardscope", id: "main") {
             ContentView(model: model)
                 .frame(minWidth: 820, minHeight: 480)
                 .task { await LaunchOptions.apply(to: model) }
@@ -68,8 +68,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, @preconcurrency QLPrev
     @preconcurrency QLPreviewPanelDelegate {
     let model = ScanModel()
 
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        // AppKit reads `-key value` pairs from the command line and opens any leftover argument as a
+        // file; a launch that opens files gets no main window. Value-less flags like --regenerable
+        // leave such leftovers, so launch options must not be taken as files.
+        UserDefaults.standard.register(defaults: ["NSTreatUnknownArgumentsAsOpen": "NO"])
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
-        // Needed when launched as a bare executable (`swift run Cleaner`) instead of an .app bundle.
+        // Needed when launched as a bare executable (`swift run Hoardscope`) instead of an .app bundle.
         NSApp.setActivationPolicy(.regular)
         NSApp.activate()
     }
@@ -123,12 +130,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, @preconcurrency QLPrev
 ///   --search <text>       (with --scan) search names once the scan is done
 ///   --regenerable         (with --scan) turn on the Regenerable filter once the scan is done
 ///   --window-size WxH     resize the window first (for checking layouts)
+///   --appearance dark|light   force an appearance (for checking both)
 ///   --self-test           drive the real UI on a temporary folder (navigation, Move to Trash), then quit
 enum LaunchOptions {
     @MainActor static func apply(to model: ScanModel) async {
         let args = CommandLine.arguments
         func value(_ flag: String) -> String? {
             args.firstIndex(of: flag).flatMap { $0 + 1 < args.count ? args[$0 + 1] : nil }
+        }
+        switch value("--appearance") {
+        case "dark": NSApp.appearance = NSAppearance(named: .darkAqua)
+        case "light": NSApp.appearance = NSAppearance(named: .aqua)
+        default: break
         }
         if args.contains("--self-test") {
             let ok = await SelfTest.run(model: model)
@@ -150,7 +163,9 @@ enum LaunchOptions {
         }
         model.scan(.folder(URL(fileURLWithPath: path)))
 
-        while model.phase == .scanning { try? await Task.sleep(for: .milliseconds(100)) }
+        while model.phase == .scanning {
+            try? await Task.sleep(for: .milliseconds(100))
+        }
         if args.contains("--reveal-largest"), let tree = model.tree, let file = tree.largestFile(under: tree.root) {
             model.reveal(file)
         }
