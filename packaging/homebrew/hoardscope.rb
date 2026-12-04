@@ -5,7 +5,7 @@
 # the DMG to the GitHub release under the name in `url`, and copy this file to the tap.
 cask "hoardscope" do
   version "1.0.0"
-  sha256 "a10a40858c14cb1bd49986cff8e2ca14af0e9b9a90943e7fbf54b20de3489a18"
+  sha256 "4c470eca31fb369aa74bd66ec5840ee2b5224beb482722d09dcf8e6731cfe78e"
 
   url "https://github.com/7rulnik/hoardscope/releases/download/v#{version}/Hoardscope-#{version}.dmg"
   name "Hoardscope"
